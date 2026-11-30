@@ -13,12 +13,18 @@ use tauri::{
     image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, CloseRequestApi, Manager, PhysicalSize, Size, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent,
+    AppHandle, CloseRequestApi, Emitter, Manager, PhysicalSize, Size, Webview, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt as AutoStartManagerExt;
 
 const MAIN_WINDOW_LABEL: &str = "main";
+const MAIN_WINDOW_ACTIVITY_EVENT: &str = "main-window-activity";
+
+#[tauri::command]
+pub(crate) fn get_main_window_activity(app: tauri::AppHandle) -> serde_json::Value {
+    main_window_activity_payload(current_main_window_activity(&app))
+}
 
 #[tauri::command]
 pub(crate) async fn open_dev_log_window(
@@ -92,6 +98,87 @@ pub(crate) struct AppRuntime {
     pub(super) is_quitting: AtomicBool,
     pub(crate) window_state_save_generation: AtomicU64,
     pub(crate) window_state_save_worker_running: AtomicBool,
+    pub(super) main_window_visible: AtomicBool,
+    pub(super) main_window_minimized: AtomicBool,
+    pub(super) main_window_focused: AtomicBool,
+    pub(super) pending_main_window_maximize: AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MainWindowActivity {
+    visible: bool,
+    focused: bool,
+}
+
+fn resolve_main_window_activity(
+    visible: bool,
+    minimized: bool,
+    focused: bool,
+) -> MainWindowActivity {
+    let effective_visible = visible && !minimized;
+    MainWindowActivity {
+        visible: effective_visible,
+        focused: effective_visible && focused,
+    }
+}
+
+fn current_main_window_activity(app: &AppHandle) -> MainWindowActivity {
+    let runtime = app.state::<AppRuntime>();
+    resolve_main_window_activity(
+        runtime.main_window_visible.load(Ordering::SeqCst),
+        runtime.main_window_minimized.load(Ordering::SeqCst),
+        runtime.main_window_focused.load(Ordering::SeqCst),
+    )
+}
+
+fn main_window_activity_payload(activity: MainWindowActivity) -> Value {
+    json!({
+        "visible": activity.visible,
+        "focused": activity.focused
+    })
+}
+
+fn emit_main_window_activity(app: &AppHandle, activity: MainWindowActivity) {
+    let _ = app.emit_to(
+        MAIN_WINDOW_LABEL,
+        MAIN_WINDOW_ACTIVITY_EVENT,
+        main_window_activity_payload(activity),
+    );
+}
+
+fn set_webview_window_content_visible(window: &WebviewWindow, visible: bool) -> Result<(), String> {
+    let webview: &Webview = window.as_ref();
+    if visible {
+        webview
+            .show()
+            .map_err(|err| format!("显示 WebView 失败: {err}"))
+    } else {
+        webview
+            .hide()
+            .map_err(|err| format!("隐藏 WebView 失败: {err}"))
+    }
+}
+
+fn set_window_webviews_visible(window: &tauri::Window, visible: bool) -> Result<(), String> {
+    for webview in window.webviews() {
+        if visible {
+            webview
+                .show()
+                .map_err(|err| format!("显示 WebView 失败: {err}"))?;
+        } else {
+            webview
+                .hide()
+                .map_err(|err| format!("隐藏 WebView 失败: {err}"))?;
+        }
+    }
+    Ok(())
+}
+
+fn log_window_visibility_error(trigger: &str, error: String) {
+    log_event_once(
+        "window_visibility_error",
+        json!({ "trigger": trigger, "error": error }),
+    );
 }
 
 const TRAY_SHOW_MAIN_WINDOW_ID: &str = "tray-show-main-window";
@@ -171,15 +258,54 @@ fn dev_log_webview_url(app: &AppHandle) -> WebviewUrl {
     WebviewUrl::App("index.html".into())
 }
 
+fn show_main_window(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
+    let runtime = app.state::<AppRuntime>();
+    if window.is_minimized().unwrap_or(false) {
+        let _ = window.unminimize();
+    }
+    runtime.main_window_visible.store(true, Ordering::SeqCst);
+    runtime.main_window_minimized.store(false, Ordering::SeqCst);
+    runtime.main_window_focused.store(true, Ordering::SeqCst);
+    window
+        .show()
+        .map_err(|err| format!("显示主窗口失败: {err}"))?;
+    set_webview_window_content_visible(window, true)?;
+    if runtime
+        .pending_main_window_maximize
+        .swap(false, Ordering::SeqCst)
+    {
+        if let Err(err) = window.maximize() {
+            log_window_visibility_error(
+                "restore_maximize",
+                format!("恢复窗口最大化状态失败: {err}"),
+            );
+        }
+    }
+    let _ = window.set_focus();
+    emit_main_window_activity(app, current_main_window_activity(app));
+    Ok(())
+}
+
+fn hide_main_window(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
+    let runtime = app.state::<AppRuntime>();
+    runtime.main_window_visible.store(false, Ordering::SeqCst);
+    runtime.main_window_minimized.store(false, Ordering::SeqCst);
+    runtime.main_window_focused.store(false, Ordering::SeqCst);
+    emit_main_window_activity(app, current_main_window_activity(app));
+    set_webview_window_content_visible(window, false)?;
+    window
+        .hide()
+        .map_err(|err| format!("收起启动窗口失败: {err}"))?;
+    Ok(())
+}
+
 pub(crate) fn focus_main_window(app: &AppHandle) {
     let Some(window) = main_window(app) else {
         return;
     };
-    if window.is_minimized().unwrap_or(false) {
-        let _ = window.unminimize();
+    if let Err(err) = show_main_window(app, &window) {
+        log_window_visibility_error("focus_main_window", err);
     }
-    let _ = window.show();
-    let _ = window.set_focus();
 }
 
 fn open_dev_log_window_impl(app: AppHandle) -> Result<Value, String> {
@@ -196,6 +322,8 @@ fn open_dev_log_window_impl(app: AppHandle) -> Result<Value, String> {
         }
         window
             .show()
+            .map_err(|err| format!("显示开发日志窗口失败: {err}"))?;
+        set_webview_window_content_visible(&window, true)
             .map_err(|err| format!("显示开发日志窗口失败: {err}"))?;
         window
             .set_focus()
@@ -217,6 +345,8 @@ fn open_dev_log_window_impl(app: AppHandle) -> Result<Value, String> {
 
 fn hide_dev_log_window_impl(app: AppHandle) -> Result<Value, String> {
     if let Some(window) = dev_log_window(&app) {
+        set_webview_window_content_visible(&window, false)
+            .map_err(|err| format!("隐藏开发日志窗口失败: {err}"))?;
         window
             .hide()
             .map_err(|err| format!("隐藏开发日志窗口失败: {err}"))?;
@@ -239,11 +369,14 @@ pub(crate) fn restore_main_window_state(app: &AppHandle) -> Result<(), String> {
             .set_size(Size::Physical(PhysicalSize::new(width, height)))
             .map_err(|err| format!("恢复窗口尺寸失败: {err}"))?;
     }
-    if bool_field(&settings, "window_is_maximized") {
-        window
-            .maximize()
-            .map_err(|err| format!("恢复窗口最大化状态失败: {err}"))?;
-    }
+    // Applying maximize on Windows sends SW_MAXIMIZE, which reveals a hidden window. Defer it
+    // until show_main_window runs so tray-only autostart stays hidden.
+    app.state::<AppRuntime>()
+        .pending_main_window_maximize
+        .store(
+            bool_field(&settings, "window_is_maximized"),
+            Ordering::SeqCst,
+        );
     Ok(())
 }
 
@@ -259,20 +392,29 @@ pub(crate) fn apply_main_window_startup_behavior(
     app: &AppHandle,
     args: &[String],
 ) -> Result<(), String> {
-    if !should_start_hidden(args)? {
-        return Ok(());
-    }
     let Some(window) = main_window(app) else {
         return Ok(());
     };
-    window
-        .hide()
-        .map_err(|err| format!("收起启动窗口失败: {err}"))?;
-    Ok(())
+    match should_start_hidden(args) {
+        Ok(true) => hide_main_window(app, &window),
+        Ok(false) => show_main_window(app, &window),
+        Err(err) => {
+            if let Err(show_err) = show_main_window(app, &window) {
+                log_window_visibility_error("startup_show_fallback", show_err);
+            }
+            Err(err)
+        }
+    }
 }
 
 fn persist_main_window_state(window: &tauri::Window) -> Result<(), String> {
-    if window.is_minimized().unwrap_or(false) {
+    if !window
+        .app_handle()
+        .state::<AppRuntime>()
+        .main_window_visible
+        .load(Ordering::SeqCst)
+        || window.is_minimized().unwrap_or(false)
+    {
         return Ok(());
     }
     let maximized = window.is_maximized().unwrap_or(false);
@@ -335,12 +477,67 @@ fn schedule_main_window_state_persist(window: &tauri::Window) {
     });
 }
 
+fn sync_main_window_minimized_state(window: &tauri::Window) {
+    let app = window.app_handle();
+    let runtime = app.state::<AppRuntime>();
+    let minimized = window.is_minimized().unwrap_or(false);
+    let was_minimized = runtime
+        .main_window_minimized
+        .swap(minimized, Ordering::SeqCst);
+    if minimized == was_minimized {
+        return;
+    }
+    if minimized {
+        runtime.main_window_focused.store(false, Ordering::SeqCst);
+        emit_main_window_activity(app, current_main_window_activity(app));
+        if let Err(err) = set_window_webviews_visible(window, false) {
+            log_window_visibility_error("minimize_hide_webview", err);
+        }
+        return;
+    }
+    if runtime.main_window_visible.load(Ordering::SeqCst) {
+        if let Err(err) = set_window_webviews_visible(window, true) {
+            log_window_visibility_error("restore_show_webview", err);
+        }
+        runtime
+            .main_window_focused
+            .store(window.is_focused().unwrap_or(false), Ordering::SeqCst);
+        emit_main_window_activity(app, current_main_window_activity(app));
+    }
+}
+
+fn handle_main_window_focus(window: &tauri::Window, focused: bool) {
+    sync_main_window_minimized_state(window);
+    let app = window.app_handle();
+    let runtime = app.state::<AppRuntime>();
+    let effective_focused = focused
+        && runtime.main_window_visible.load(Ordering::SeqCst)
+        && !runtime.main_window_minimized.load(Ordering::SeqCst);
+    let prev_focused = runtime
+        .main_window_focused
+        .swap(effective_focused, Ordering::SeqCst);
+    if effective_focused != prev_focused {
+        emit_main_window_activity(app, current_main_window_activity(app));
+    }
+}
+
 pub(crate) fn handle_main_window_event(window: &tauri::Window, event: &WindowEvent) {
     if window.label() != MAIN_WINDOW_LABEL {
         return;
     }
     match event {
-        WindowEvent::Resized(_) => schedule_main_window_state_persist(window),
+        WindowEvent::Resized(_) => {
+            sync_main_window_minimized_state(window);
+            if window
+                .app_handle()
+                .state::<AppRuntime>()
+                .main_window_visible
+                .load(Ordering::SeqCst)
+            {
+                schedule_main_window_state_persist(window);
+            }
+        }
+        WindowEvent::Focused(focused) => handle_main_window_focus(window, *focused),
         WindowEvent::CloseRequested { api, .. } => handle_main_window_close(window, api),
         _ => {}
     }
@@ -365,7 +562,17 @@ fn handle_main_window_close(window: &tauri::Window, api: &CloseRequestApi) {
         return;
     }
     api.prevent_close();
-    let _ = window.hide();
+    let runtime = app.state::<AppRuntime>();
+    runtime.main_window_visible.store(false, Ordering::SeqCst);
+    runtime.main_window_minimized.store(false, Ordering::SeqCst);
+    runtime.main_window_focused.store(false, Ordering::SeqCst);
+    emit_main_window_activity(&app, current_main_window_activity(&app));
+    if let Err(err) = set_window_webviews_visible(window, false) {
+        log_window_visibility_error("close_hide_webview", err);
+    }
+    if let Err(err) = window.hide() {
+        log_window_visibility_error("close_hide_window", format!("隐藏主窗口失败: {err}"));
+    }
 }
 
 #[cfg(test)]
@@ -388,5 +595,37 @@ mod tests {
     #[test]
     fn validate_system_auto_start_allows_enabled_in_supported_mode() {
         assert_eq!(validate_system_auto_start_for_mode(true, true), Ok(()));
+    }
+
+    #[test]
+    fn resolve_main_window_activity_clears_focus_when_hidden_or_minimized() {
+        assert_eq!(
+            resolve_main_window_activity(false, false, true),
+            MainWindowActivity {
+                visible: false,
+                focused: false
+            }
+        );
+        assert_eq!(
+            resolve_main_window_activity(true, true, true),
+            MainWindowActivity {
+                visible: false,
+                focused: false
+            }
+        );
+        assert_eq!(
+            resolve_main_window_activity(true, false, false),
+            MainWindowActivity {
+                visible: true,
+                focused: false
+            }
+        );
+        assert_eq!(
+            resolve_main_window_activity(true, false, true),
+            MainWindowActivity {
+                visible: true,
+                focused: true
+            }
+        );
     }
 }

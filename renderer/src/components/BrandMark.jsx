@@ -1,5 +1,10 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
 import { useEffect, useRef, useState } from 'react';
+import {
+  getWindowActivity,
+  subscribeWindowActivity,
+  syncWindowActivity
+} from '../hooks/windowActivity';
 
 const BRAND_ANIMATION_URL = `${import.meta.env.BASE_URL}assets/brand-elephant.json`;
 const IDLE_SEGMENT = [0, 135];
@@ -26,7 +31,8 @@ export default function BrandMark() {
     async function loadBrandAnimation() {
       const [{ default: lottie }, response] = await Promise.all([
         import('lottie-web/build/player/lottie_light'),
-        fetch(BRAND_ANIMATION_URL)
+        fetch(BRAND_ANIMATION_URL),
+        syncWindowActivity()
       ]);
       if (!response.ok) {
         throw new Error(`加载品牌动画失败: ${response.status}`);
@@ -45,8 +51,14 @@ export default function BrandMark() {
           preserveAspectRatio: 'xMidYMid meet'
         }
       });
+      // Render at the asset's native 30fps instead of interpolating SVG DOM on every 165Hz rAF tick.
+      animation.setSubframe(false);
       animationRef.current = animation;
-      const isWindowActive = () => document.visibilityState !== 'hidden' && document.hasFocus();
+      let idleSegmentStarted = false;
+      const isWindowActive = () => {
+        const activity = getWindowActivity();
+        return activity.visible && activity.focused;
+      };
 
       const playIdle = () => {
         if (!isWindowActive()) {
@@ -54,7 +66,12 @@ export default function BrandMark() {
           return;
         }
         animation.loop = true;
-        animation.playSegments(IDLE_SEGMENT, true);
+        if (!idleSegmentStarted) {
+          idleSegmentStarted = true;
+          animation.playSegments(IDLE_SEGMENT, true);
+          return;
+        }
+        animation.play();
       };
 
       const handleComplete = () => {
@@ -62,6 +79,7 @@ export default function BrandMark() {
           return;
         }
         clickedRef.current = false;
+        idleSegmentStarted = false;
         playIdle();
       };
 
@@ -77,17 +95,10 @@ export default function BrandMark() {
         playIdle();
       };
 
-      animation.addEventListener('DOMLoaded', playIdle);
+      animation.addEventListener('DOMLoaded', syncAnimationWithWindowActivity);
       animation.addEventListener('complete', handleComplete);
-      document.addEventListener('visibilitychange', syncAnimationWithWindowActivity);
-      window.addEventListener('focus', syncAnimationWithWindowActivity);
-      window.addEventListener('blur', syncAnimationWithWindowActivity);
-      removeWindowActivityHandlers = () => {
-        document.removeEventListener('visibilitychange', syncAnimationWithWindowActivity);
-        window.removeEventListener('focus', syncAnimationWithWindowActivity);
-        window.removeEventListener('blur', syncAnimationWithWindowActivity);
-      };
-      playIdle();
+      removeWindowActivityHandlers = subscribeWindowActivity(syncAnimationWithWindowActivity);
+      syncAnimationWithWindowActivity();
     }
 
     loadBrandAnimation().catch((err) => {
@@ -170,7 +181,8 @@ export default function BrandMark() {
   }
 
   function playClickedSegment() {
-    if (document.visibilityState === 'hidden' || !document.hasFocus()) {
+    const activity = getWindowActivity();
+    if (!activity.visible || !activity.focused) {
       return;
     }
     setPinned(true);

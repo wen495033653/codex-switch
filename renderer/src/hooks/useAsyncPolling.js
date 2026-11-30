@@ -1,4 +1,5 @@
 import { useEffect, useRef } from 'react';
+import { getWindowActivity, subscribeWindowActivity } from './windowActivity';
 
 export function useAsyncPolling(callback, {
   enabled = true,
@@ -25,7 +26,7 @@ export function useAsyncPolling(callback, {
     const isCurrent = () => !disposed && generationRef.current === generation;
     const run = async () => {
       if (!enabled || inFlightRef.current) return;
-      if (pauseWhenHidden && document.visibilityState === 'hidden') return;
+      if (pauseWhenHidden && !getWindowActivity().visible) return;
 
       inFlightRef.current = true;
       try {
@@ -40,22 +41,23 @@ export function useAsyncPolling(callback, {
     const timer = enabled && Number(intervalMs) > 0
       ? window.setInterval(() => void run(), Number(intervalMs))
       : null;
-    const handleFocus = () => void run();
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') void run();
-    };
-
-    if (enabled && refreshOnFocus) window.addEventListener('focus', handleFocus);
-    if (enabled && refreshOnVisible) {
-      document.addEventListener('visibilitychange', handleVisibilityChange);
-    }
+    const unsubscribeActivity = enabled && (refreshOnFocus || refreshOnVisible || pauseWhenHidden)
+      ? subscribeWindowActivity((next, prev) => {
+        if (refreshOnVisible && next.visible && !prev.visible) {
+          void run();
+          return;
+        }
+        if (refreshOnFocus && next.focused && !prev.focused) {
+          void run();
+        }
+      })
+      : (() => {});
 
     return () => {
       disposed = true;
       generationRef.current += 1;
       if (timer !== null) window.clearInterval(timer);
-      window.removeEventListener('focus', handleFocus);
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      unsubscribeActivity();
     };
   }, [enabled, intervalMs, pauseWhenHidden, refreshKey, refreshOnFocus, refreshOnVisible, runImmediately]);
 }

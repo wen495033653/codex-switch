@@ -148,13 +148,13 @@ textarea:focus-visible,
   align-items: center;
   gap: 18px;
   border-bottom: 1px solid var(--border-subtle);
-  background: color-mix(in srgb, var(--surface-app) 88%, transparent);
-  backdrop-filter: blur(18px) saturate(125%);
+  background: var(--surface-app);
+  backdrop-filter: none;
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.02);
 }
 
 html[data-theme="light"] .navbar {
-  background: rgba(249, 249, 249, 0.92);
+  background: var(--surface-app);
   border-bottom-color: var(--border-subtle);
   box-shadow: 0 1px 0 rgba(26, 28, 31, 0.02);
 }

@@ -175,6 +175,7 @@ fn main() {
             commands::general::get_app_version,
             commands::general::get_data_dir,
             commands::general::open_data_dir,
+            desktop::get_main_window_activity,
             desktop::open_dev_log_window,
             desktop::hide_dev_log_window,
             commands::quota::get_refresh_all_status,
