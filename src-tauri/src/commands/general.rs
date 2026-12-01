@@ -8,12 +8,11 @@ use crate::{
     desktop::{sync_system_auto_start, validate_system_auto_start},
     json_util::{bool_field, has_key},
     model_instructions::{
-        enabled_in_settings as model_instructions_enabled, prepare_model_instructions_for_enable,
-        resolve_model_instructions_file, ModelInstructionsPreparation,
-        CONFIG_KEY as MODEL_INSTRUCTIONS_CONFIG_KEY,
+        apply_codex_model_instructions_state_to_settings, prepare_model_instructions_for_enable,
+        ModelInstructionsPreparation, CONFIG_KEY as MODEL_INSTRUCTIONS_CONFIG_KEY,
     },
     paths::app_data_dir,
-    settings::{read_settings_value, update_settings_value},
+    settings::read_settings_value,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -65,7 +64,9 @@ pub(crate) async fn get_settings() -> Result<Value, String> {
     run_blocking("读取设置", || {
         Ok(json!({
             "ok": true,
-            "settings": apply_codex_proxy_env_state_to_settings(read_settings_value()?)?
+            "settings": apply_codex_model_instructions_state_to_settings(
+                apply_codex_proxy_env_state_to_settings(read_settings_value()?)?,
+            )?
         }))
     })
     .await
@@ -91,7 +92,9 @@ fn update_settings_impl(app: &AppHandle, patch: &Value) -> Result<Value, String>
     if let Some(enabled) = desired_auto_start {
         validate_system_auto_start(enabled)?;
     }
-    let settings = apply_codex_proxy_env_state_to_settings(update_command_settings(patch)?)?;
+    let settings = apply_codex_model_instructions_state_to_settings(
+        apply_codex_proxy_env_state_to_settings(update_command_settings(patch)?)?,
+    )?;
     if let Some(enabled) = desired_auto_start {
         sync_system_auto_start(app, enabled)?;
     }
@@ -150,13 +153,13 @@ fn set_codex_model_instructions_enabled_impl(
             }
         }
     } else {
-        sync_codex_model_instructions_config(app, false)?;
+        remove_config_values(&[MODEL_INSTRUCTIONS_CONFIG_KEY])?;
         None
     };
 
-    let settings = apply_codex_proxy_env_state_to_settings(update_settings_value(&json!({
-        "codex_model_instructions_enabled": enabled
-    }))?)?;
+    let settings = apply_codex_model_instructions_state_to_settings(
+        apply_codex_proxy_env_state_to_settings(read_settings_value()?)?,
+    )?;
     let message = if enabled {
         "GPT 破甲已替换，重启 Codex 后生效。"
     } else {
@@ -170,22 +173,6 @@ fn set_codex_model_instructions_enabled_impl(
         "backupPath": backup_path,
         "settings": settings
     }))
-}
-
-pub(crate) fn sync_codex_model_instructions_config_for_current_settings(
-    app: &AppHandle,
-) -> Result<(), String> {
-    let settings = read_settings_value()?;
-    sync_codex_model_instructions_config(app, model_instructions_enabled(&settings))
-}
-
-fn sync_codex_model_instructions_config(app: &AppHandle, enabled: bool) -> Result<(), String> {
-    if enabled {
-        let path = resolve_model_instructions_file(app)?;
-        set_config_values(vec![(MODEL_INSTRUCTIONS_CONFIG_KEY, path)])
-    } else {
-        remove_config_values(&[MODEL_INSTRUCTIONS_CONFIG_KEY])
-    }
 }
 
 #[tauri::command]

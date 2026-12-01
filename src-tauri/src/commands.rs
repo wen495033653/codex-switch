@@ -118,8 +118,6 @@ fn apply_complete_api_mode_profile_if_active(settings: &Value) -> Result<(), Str
     }
 }
 
-pub(crate) use general::sync_codex_model_instructions_config_for_current_settings;
-
 #[cfg(test)]
 mod tests {
     use super::*;

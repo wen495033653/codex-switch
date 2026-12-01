@@ -120,3 +120,13 @@ test('disable completes directly without a confirmation dialog', async () => {
   assert.equal(f.render().modelInstructionsConfirmation, null);
   assert.equal(f.draft.codex_model_instructions_enabled, false);
 });
+
+test('model instructions default off and have no startup auto-sync', () => {
+  const appStateSource = fs.readFileSync(new URL('../renderer/src/utils/appState.js', import.meta.url), 'utf8');
+  assert.match(appStateSource, /codex_model_instructions_enabled:\s*false/);
+  const codexPageSource = fs.readFileSync(new URL('../renderer/src/components/CodexPage.jsx', import.meta.url), 'utf8');
+  assert.match(codexPageSource, /settingsDraft\.codex_model_instructions_enabled\s*===\s*true/);
+  const mainSource = fs.readFileSync(new URL('../src-tauri/src/main.rs', import.meta.url), 'utf8');
+  assert.ok(!mainSource.includes('sync_model_instructions_config'));
+  assert.ok(!mainSource.includes('sync_codex_model_instructions_config'));
+});

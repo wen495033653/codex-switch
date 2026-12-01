@@ -96,7 +96,7 @@ fn main() {
                 return Ok(());
             }
             // Each startup step is independent; a failure is recorded and startup continues.
-            let startup_steps: [(&str, Result<(), String>); 4] = [
+            let startup_steps: [(&str, Result<(), String>); 3] = [
                 (
                     "sync_system_auto_start",
                     sync_system_auto_start_from_settings(app.handle()),
@@ -104,13 +104,6 @@ fn main() {
                 (
                     "restore_api_mode",
                     accounts::restore_api_mode_if_selected().map(|_| ()),
-                ),
-                (
-                    "sync_model_instructions_config",
-                    commands::sync_codex_model_instructions_config_for_current_settings(
-                        app.handle(),
-                    )
-                    .map(|_| ()),
                 ),
                 (
                     "record_usage_attribution",

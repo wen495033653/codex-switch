@@ -15,6 +15,7 @@ use crate::{
         read_root_config, read_table_config, remove_remote_control_config, remove_table_config,
     },
     json_util::string_field,
+    model_instructions::apply_codex_model_instructions_state_to_settings,
     paths::{app_data_dir, auth_path},
     settings::{
         default_api_mode, read_settings_value, remote_control_config_enabled_from_settings,
@@ -670,7 +671,9 @@ fn disable_remote_control_after_login_expired() -> Result<(Value, bool), String>
         REMOTE_CONTROL_ENABLED_SETTING_KEY: false
     }))?;
     super::cdp::stop_codex_api_quota_hooks()?;
-    let settings = super::proxy_env::apply_codex_proxy_env_state_to_settings(settings)?;
+    let settings = apply_codex_model_instructions_state_to_settings(
+        super::proxy_env::apply_codex_proxy_env_state_to_settings(settings)?,
+    )?;
     let changed = sync_remote_control_runtime_for_current_settings("remote_control_login_expired")?;
     Ok((settings, changed))
 }
@@ -808,6 +811,9 @@ fn get_codex_remote_control_status_impl() -> Result<Value, String> {
         "connectionStatus": connection_status
     });
     if let Some(message) = auto_disable_message {
+        let settings = apply_codex_model_instructions_state_to_settings(
+            super::proxy_env::apply_codex_proxy_env_state_to_settings(settings)?,
+        )?;
         response = attach_remote_control_auto_disabled_response(
             response,
             settings,
@@ -818,6 +824,9 @@ fn get_codex_remote_control_status_impl() -> Result<Value, String> {
             if changed { process_status_error } else { None },
         );
     } else if !remote_control_config_enabled_from_settings(&settings) {
+        let settings = apply_codex_model_instructions_state_to_settings(
+            super::proxy_env::apply_codex_proxy_env_state_to_settings(settings)?,
+        )?;
         if let Some(response) = response.as_object_mut() {
             response.insert("settings".to_string(), settings);
             if let Ok(store) = read_store_value() {
@@ -857,7 +866,9 @@ fn set_codex_remote_control_enabled_impl(enabled: bool) -> Result<Value, String>
     if !remote_control_enabled_from_settings(&settings) {
         super::cdp::stop_codex_api_quota_hooks()?;
     }
-    let settings = super::proxy_env::apply_codex_proxy_env_state_to_settings(settings)?;
+    let settings = apply_codex_model_instructions_state_to_settings(
+        super::proxy_env::apply_codex_proxy_env_state_to_settings(settings)?,
+    )?;
     let changed =
         sync_remote_control_runtime_for_current_settings("set_codex_remote_control_enabled")?;
     let restart_required = codex_app_running && changed;
@@ -899,7 +910,9 @@ fn set_codex_remote_control_account_id_impl(id: &str) -> Result<Value, String> {
     let settings = update_settings_value(&json!({
         REMOTE_CONTROL_ACCOUNT_SETTING_KEY: account_id
     }))?;
-    let settings = super::proxy_env::apply_codex_proxy_env_state_to_settings(settings)?;
+    let settings = apply_codex_model_instructions_state_to_settings(
+        super::proxy_env::apply_codex_proxy_env_state_to_settings(settings)?,
+    )?;
     let changed = if remote_control_enabled_from_settings(&settings) {
         sync_remote_control_runtime_for_current_settings("set_codex_remote_control_account_id")?
     } else {

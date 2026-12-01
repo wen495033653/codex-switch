@@ -1,11 +1,11 @@
 use crate::{
     app_log::log_event,
     blocking_task::run_blocking,
+    model_instructions::apply_codex_model_instructions_state_to_settings,
     settings::{remote_control_enabled_from_settings, update_settings_value},
 };
 use serde_json::{json, Value};
 use std::time::Instant;
-use tauri::AppHandle;
 
 mod cdp;
 mod codex_app_instances;
@@ -52,12 +52,9 @@ pub(crate) async fn restart_current_codex_app_normal() -> Result<Value, String> 
 }
 
 #[tauri::command]
-pub(crate) async fn open_codex_app_instance(
-    app: AppHandle,
-    payload: Value,
-) -> Result<Value, String> {
+pub(crate) async fn open_codex_app_instance(payload: Value) -> Result<Value, String> {
     run_blocking("打开 Codex 多开实例", move || {
-        codex_app_instances::open_codex_app_instance(app, payload)
+        codex_app_instances::open_codex_app_instance(payload)
     })
     .await
 }
@@ -113,8 +110,9 @@ fn set_codex_proxy_env_enabled_impl(enabled: bool, proxy_url: &str) -> Result<Va
     if enabled {
         patch["codex_proxy_url"] = Value::String(proxy_url.clone());
     }
-    let settings =
-        proxy_env::apply_codex_proxy_env_state_to_settings(update_settings_value(&patch)?)?;
+    let settings = apply_codex_model_instructions_state_to_settings(
+        proxy_env::apply_codex_proxy_env_state_to_settings(update_settings_value(&patch)?)?,
+    )?;
     let remote_control_runtime = sync_remote_control_runtime_after_proxy_change(&settings);
 
     Ok(json!({

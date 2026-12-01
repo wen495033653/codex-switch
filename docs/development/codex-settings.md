@@ -63,6 +63,11 @@
 - 还原：把备份文件复制回同目录的 `gpt-unrestricted.md`。备份不会被自动删除。
 - 验证：`cargo test model_instructions::tests`（临时目录真实读写：字节保留、首次初始化、确认前零写入、保留、覆盖与备份一致）；`scripts/test-model-instructions-confirm.mjs`（弹窗前状态不变、取消不发送、两种选择、失败保留弹窗）；Vite SSR 静态渲染检查中英文文案。没有在真实界面点击覆盖，没有动过本机正在使用的文件。
 
+### 改为单次手动替换，不再开机自动同步（2026-12-01）
+
+- 此前虽然前端已改成“一键替换 / 关闭”按钮，但后端仍在 `settings.json` 持久化默认 `true` 的 `codex_model_instructions_enabled`，且每次启动执行 `sync_model_instructions_config`、打开多开实例时也按该持久化标记调用 `resolve_model_instructions_file`，导致用户手动在 `~/.codex/config.toml` 中注释或移除 `model_instructions_file` 后，重启 Codex Switch 会被重新写回。
+- 现在改为纯单次操作：移除启动自动同步与持久化字段（旧 `settings.json` 中的 `codex_model_instructions_enabled` 读取时丢弃、patch 时忽略）；前端是否显示“关闭”按钮以及多开实例是否写入 `model_instructions_file`，均直接以主 `~/.codex/config.toml` 根区当前是否配置了非空 `model_instructions_file` 为准，绝不在启动或后台回写。只有用户主动点击“一键替换”并确认时写文件与 `config.toml` 一次，或点击“关闭”时删除 `model_instructions_file` 一次。
+
 ## 原生插件与 CDP（2026-09-06）
 
 - 删除了“Plugin 增强”开关、它的设置字段和对 `plugin/list` 请求的 Hook，改用 Codex 原生插件目录。旧设置字段 `codex_plugins_enabled` 在读取时丢弃，不再触发重启或注入。

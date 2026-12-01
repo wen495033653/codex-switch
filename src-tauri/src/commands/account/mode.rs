@@ -12,6 +12,7 @@ use crate::{
     },
     commands::lock_api_profile_operation,
     json_util::{bool_field, raw_string_field, string_field},
+    model_instructions::apply_codex_model_instructions_state_to_settings,
     quota::{refresh_active_account_usage_in_background, sync_account_usage_in_background},
     settings::{read_settings_value, update_settings_value, update_settings_value_checked},
     usage_stats::with_api_switch_attribution,
@@ -164,6 +165,7 @@ pub(super) fn delete_account_impl(id: String) -> Result<Value, String> {
     } else {
         (settings_before.clone(), false)
     };
+    let settings = apply_codex_model_instructions_state_to_settings(settings)?;
     let store = remove_store_account(profile_id)?;
     let fallback_applied =
         missing_remote_control_account_fallback_applied(&settings_before, &settings);
@@ -248,6 +250,10 @@ pub(super) fn switch_api_mode_impl(
             Ok(current) => settings = current,
             Err(error) => sync_errors.push(error),
         }
+    }
+    match apply_codex_model_instructions_state_to_settings(settings.clone()) {
+        Ok(current) => settings = current,
+        Err(error) => sync_errors.push(error),
     }
     let fallback_applied =
         missing_remote_control_account_fallback_applied(&settings_before_sync, &settings);

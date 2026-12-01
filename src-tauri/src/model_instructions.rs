@@ -1,8 +1,9 @@
 use crate::{
     atomic_file::write_file_atomically,
+    codex_config::read_root_config,
     paths::{codex_dir, ensure_parent_dir},
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     fs,
     io::{self, ErrorKind},
@@ -12,13 +13,34 @@ use tauri::{path::BaseDirectory, AppHandle, Manager};
 
 pub(crate) const FILE_NAME: &str = "gpt-unrestricted.md";
 pub(crate) const CONFIG_KEY: &str = "model_instructions_file";
-pub(crate) const SETTING_KEY: &str = "codex_model_instructions_enabled";
+const SETTING_KEY: &str = "codex_model_instructions_enabled";
 
-pub(crate) fn enabled_in_settings(settings: &Value) -> bool {
+pub(crate) fn configured_model_instructions_file() -> Result<Option<String>, String> {
+    Ok(configured_model_instructions_file_in_root(
+        &read_root_config()?,
+    ))
+}
+
+fn configured_model_instructions_file_in_root(root: &Map<String, Value>) -> Option<String> {
+    root.get(CONFIG_KEY)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
+pub(crate) fn apply_codex_model_instructions_state_to_settings(
+    settings: Value,
+) -> Result<Value, String> {
+    let enabled = configured_model_instructions_file()?.is_some();
+    Ok(apply_model_instructions_enabled_state(settings, enabled))
+}
+
+fn apply_model_instructions_enabled_state(mut settings: Value, enabled: bool) -> Value {
+    if let Some(settings) = settings.as_object_mut() {
+        settings.insert(SETTING_KEY.to_string(), Value::Bool(enabled));
+    }
     settings
-        .get(SETTING_KEY)
-        .and_then(Value::as_bool)
-        .unwrap_or(true)
 }
 
 #[derive(Debug)]
@@ -109,12 +131,6 @@ fn replace_model_instructions_file(source: &Path, target: &Path) -> Result<PathB
         )
     })?;
     Ok(backup)
-}
-
-pub(crate) fn resolve_model_instructions_file(app: &AppHandle) -> Result<String, String> {
-    let target = user_model_instructions_file()?;
-    initialize_model_instructions_file(&target, || bundled_model_instructions_file(app))?;
-    Ok(path_for_config(&target))
 }
 
 fn bundled_model_instructions_file(app: &AppHandle) -> Result<PathBuf, String> {
@@ -368,6 +384,37 @@ mod tests {
             }
         ));
         assert_eq!(fs::read_to_string(target).unwrap(), "bundled");
+    }
+
+    #[test]
+    fn configured_model_instructions_reads_only_non_empty_string_from_root_config() {
+        let mut root = Map::new();
+        assert_eq!(configured_model_instructions_file_in_root(&root), None);
+
+        root.insert(CONFIG_KEY.to_string(), Value::String("   ".to_string()));
+        assert_eq!(configured_model_instructions_file_in_root(&root), None);
+
+        root.insert(CONFIG_KEY.to_string(), Value::Bool(true));
+        assert_eq!(configured_model_instructions_file_in_root(&root), None);
+
+        root.insert(
+            CONFIG_KEY.to_string(),
+            Value::String(" C:/CodexHome/gpt-unrestricted.md ".to_string()),
+        );
+        assert_eq!(
+            configured_model_instructions_file_in_root(&root).as_deref(),
+            Some("C:/CodexHome/gpt-unrestricted.md")
+        );
+    }
+
+    #[test]
+    fn apply_model_instructions_state_sets_flag_from_live_config() {
+        let disabled = apply_model_instructions_enabled_state(serde_json::json!({}), false);
+        assert_eq!(disabled[SETTING_KEY], Value::Bool(false));
+
+        let enabled =
+            apply_model_instructions_enabled_state(serde_json::json!({ SETTING_KEY: false }), true);
+        assert_eq!(enabled[SETTING_KEY], Value::Bool(true));
     }
 
     #[test]

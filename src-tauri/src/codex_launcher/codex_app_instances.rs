@@ -3,9 +3,7 @@ use crate::{
     app_log::{account_label, log_event, log_event_once},
     json_file::write_json_file,
     json_util::string_field,
-    model_instructions::{
-        enabled_in_settings as model_instructions_enabled, resolve_model_instructions_file,
-    },
+    model_instructions::configured_model_instructions_file,
     paths::{codex_app_instances_dir, codex_dir},
     session_manager::migrate_legacy_codex_data_for_root,
     settings::{default_api_mode, read_settings_value},
@@ -20,7 +18,6 @@ use std::{
     thread,
     time::Duration as StdDuration,
 };
-use tauri::AppHandle;
 
 mod desktop_install;
 mod instance_config;
@@ -44,7 +41,7 @@ struct CodexAppInstancePaths {
     user_data_dir: PathBuf,
 }
 
-pub(crate) fn open_codex_app_instance(app: AppHandle, payload: Value) -> Result<Value, String> {
+pub(crate) fn open_codex_app_instance(payload: Value) -> Result<Value, String> {
     if !cfg!(any(windows, target_os = "macos")) {
         return Err("Codex 多开目前仅支持 Windows 和 macOS".to_string());
     }
@@ -62,7 +59,7 @@ pub(crate) fn open_codex_app_instance(app: AppHandle, payload: Value) -> Result<
         _ => return Err("Codex 多开目标类型无效".to_string()),
     };
     let executable = codex_app_executable()?;
-    let paths = prepare_instance_paths(&app, &channel)?;
+    let paths = prepare_instance_paths(&channel)?;
     let args = vec![format!(
         "--user-data-dir={}",
         paths.user_data_dir.to_string_lossy()
@@ -547,10 +544,7 @@ fn api_key_for_profile(settings: &Value, profile: &Value) -> Result<String, Stri
     Ok(read_runtime_api_key())
 }
 
-fn prepare_instance_paths(
-    app: &AppHandle,
-    channel: &CodexAppChannel,
-) -> Result<CodexAppInstancePaths, String> {
+fn prepare_instance_paths(channel: &CodexAppChannel) -> Result<CodexAppInstancePaths, String> {
     let root = codex_app_instances_dir()?.join(&channel.key);
     let codex_home = root.join("codex-home");
     let user_data_dir = root.join("user-data");
@@ -565,7 +559,7 @@ fn prepare_instance_paths(
     })?;
     let migration_report = migrate_legacy_codex_data_for_root(&codex_home)?;
     log_event("codex_app_instance_data_migration", migration_report);
-    sync_instance_codex_home(app, &codex_home, channel)?;
+    sync_instance_codex_home(&codex_home, channel)?;
     write_instance_marker(&root, channel)?;
 
     Ok(CodexAppInstancePaths {
@@ -602,18 +596,9 @@ fn trigger_instance_legacy_migration(codex_home: PathBuf) {
     });
 }
 
-fn sync_instance_codex_home(
-    app: &AppHandle,
-    target_home: &Path,
-    channel: &CodexAppChannel,
-) -> Result<(), String> {
+fn sync_instance_codex_home(target_home: &Path, channel: &CodexAppChannel) -> Result<(), String> {
     let source_home = codex_dir()?;
-    let settings = read_settings_value()?;
-    let model_instructions_file = if model_instructions_enabled(&settings) {
-        Some(resolve_model_instructions_file(app)?)
-    } else {
-        None
-    };
+    let model_instructions_file = configured_model_instructions_file()?;
     write_json_file(
         &target_home.join("auth.json"),
         "实例 auth.json",

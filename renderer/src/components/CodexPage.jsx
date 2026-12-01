@@ -37,7 +37,7 @@ export default function CodexPage({
     updateCodexProxySettings
 }) {
     const { t } = useI18n();
-    const modelInstructionsEnabled = settingsDraft.codex_model_instructions_enabled !== false;
+    const modelInstructionsEnabled = settingsDraft.codex_model_instructions_enabled === true;
     const codexAppProcessStatus = useCodexProcessStatus();
     const computerUseDocs = useCodexComputerUseDocs({ toast, toastError });
     const remoteControlStatus = useRemoteControlStatus({

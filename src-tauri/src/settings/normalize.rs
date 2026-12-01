@@ -172,10 +172,6 @@ pub(crate) fn normalize_settings(data: &Value) -> Value {
         "background_refresh_interval_minutes": background_refresh_interval_minutes,
         "codex_proxy_url": codex_proxy_url,
         "codex_proxy_env_enabled": bool_field(data, "codex_proxy_env_enabled"),
-        "codex_model_instructions_enabled": data
-            .get("codex_model_instructions_enabled")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
         "codex_remote_control_enabled": bool_field(data, "codex_remote_control_enabled")
             || bool_field(data, "codex_remote_control_hook_enabled"),
         "codex_remote_control_account_id": string_field(data, "codex_remote_control_account_id"),
@@ -320,29 +316,16 @@ mod tests {
     }
 
     #[test]
-    fn normalize_settings_enables_codex_model_instructions_by_default() {
-        let settings = normalize_settings(&json!({}));
-
-        assert_eq!(
-            settings
+    fn normalize_settings_discards_retired_model_instructions_flag() {
+        for input in [
+            json!({}),
+            json!({"codex_model_instructions_enabled": true}),
+            json!({"codex_model_instructions_enabled": false}),
+        ] {
+            assert!(normalize_settings(&input)
                 .get("codex_model_instructions_enabled")
-                .and_then(Value::as_bool),
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn normalize_settings_preserves_codex_model_instructions_disabled() {
-        let settings = normalize_settings(&json!({
-            "codex_model_instructions_enabled": false
-        }));
-
-        assert_eq!(
-            settings
-                .get("codex_model_instructions_enabled")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
+                .is_none());
+        }
     }
 
     #[test]

@@ -161,17 +161,6 @@ pub(super) fn apply_settings_patch(
             Value::Bool(bool_field(patch, "codex_proxy_env_enabled")),
         );
     }
-    if has_key(patch, "codex_model_instructions_enabled") {
-        object.insert(
-            "codex_model_instructions_enabled".to_string(),
-            Value::Bool(
-                patch
-                    .get("codex_model_instructions_enabled")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true),
-            ),
-        );
-    }
     if has_key(patch, "codex_remote_control_enabled")
         || has_key(patch, "codex_remote_control_hook_enabled")
     {
@@ -485,23 +474,18 @@ mod tests {
     }
 
     #[test]
-    fn apply_settings_patch_updates_codex_model_instructions_enabled() {
+    fn apply_settings_patch_does_not_restore_retired_model_instructions_flag() {
         let mut object = Map::new();
 
         apply_settings_patch(
             &mut object,
             &json!({
-                "codex_model_instructions_enabled": false
+                "codex_model_instructions_enabled": true
             }),
         )
         .unwrap();
 
-        assert_eq!(
-            object
-                .get("codex_model_instructions_enabled")
-                .and_then(Value::as_bool),
-            Some(false)
-        );
+        assert!(object.get("codex_model_instructions_enabled").is_none());
     }
 
     #[test]
