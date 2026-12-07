@@ -1311,3 +1311,685 @@ fn preflight_checks_a_file_rewritten_by_someone_else_from_the_start() {
 
     fs::remove_dir_all(&sessions_dir).unwrap();
 }
+
+fn create_global_state_sqlite(path: &Path, user_version: i64, rows: &[(&str, &str, &str)]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let connection = Connection::open(path).unwrap();
+    connection
+        .execute_batch(&format!(
+            "PRAGMA journal_mode = DELETE;
+             PRAGMA user_version = {user_version};
+             CREATE TABLE settings (
+                 scope TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 PRIMARY KEY (scope, key)
+             ) WITHOUT ROWID;"
+        ))
+        .unwrap();
+    for (scope, key, value) in rows {
+        connection
+            .execute(
+                "INSERT INTO settings (scope, key, value) VALUES (?1, ?2, ?3)",
+                (scope, key, value),
+            )
+            .unwrap();
+    }
+}
+
+fn read_global_state_sqlite_row(path: &Path, scope: &str, key: &str) -> Option<String> {
+    let connection = Connection::open(path).unwrap();
+    let mut statement = connection
+        .prepare("SELECT value FROM settings WHERE scope = ?1 AND key = ?2")
+        .unwrap();
+    let mut rows = statement.query((scope, key)).unwrap();
+    rows.next()
+        .unwrap()
+        .map(|row| row.get::<_, String>(0).unwrap())
+}
+
+#[test]
+fn sync_global_state_sqlite_normalizes_workspace_roots_overwrites_backup_and_preserves_invariants()
+{
+    let temp_dir = unique_sessions_dir("global-state-sqlite-workspace-roots");
+    let sqlite_path = temp_dir.join(GLOBAL_STATE_SQLITE_FILE_NAME);
+    let sqlite_backup = temp_dir.join(format!("{GLOBAL_STATE_SQLITE_FILE_NAME}.bak"));
+    let legacy_json_backup = temp_dir.join(format!("{GLOBAL_STATE_FILE_NAME}.bak"));
+    let owner = "owner-hash-1";
+    let owner_atoms_key = format!("electron-owner-atoms:{owner}");
+    let owner_open_targets_key = format!("electron-owner-value:open-in-target-preferences:{owner}");
+
+    create_global_state_sqlite(
+        &sqlite_path,
+        1,
+        &[
+            ("global", "electron-persisted-atom-state", "{}"),
+            ("global", owner_atoms_key.as_str(), "{}"),
+            (
+                "global",
+                "electron-saved-workspace-roots",
+                r#"["\\\\?\\C:\\work","C:/work"]"#,
+            ),
+            ("global", "project-order", r#"["\\\\?\\C:\\work"]"#),
+            ("global", "active-workspace-roots", r#""\\\\?\\C:\\work""#),
+            (
+                "global",
+                "electron-workspace-root-labels",
+                r#"{"\\\\?\\C:\\work":"Work"}"#,
+            ),
+            (
+                "global",
+                "open-in-target-preferences",
+                r#"{"default":"current","perPath":{"\\\\?\\C:\\work":"new-window"}}"#,
+            ),
+            (
+                "global",
+                owner_open_targets_key.as_str(),
+                r#"{"global":"vscode","perPath":{"\\\\?\\D:\\Workspace\\demo":"vscode"}}"#,
+            ),
+            ("global", "other-setting", "true"),
+        ],
+    );
+
+    // Preflight preview must not write the DB or create any backup.
+    let preview = preview_global_state_workspace_roots(&sqlite_path).unwrap();
+    assert_eq!(preview, 6);
+    assert!(!sqlite_backup.exists());
+    assert!(!legacy_json_backup.exists());
+
+    // First sync creates `.codex-global-state.sqlite.bak` (never `.codex-global-state.json.bak`).
+    let updated = sync_global_state_workspace_roots(&sqlite_path).unwrap();
+    assert_eq!(updated, 6);
+    assert!(sqlite_backup.exists());
+    assert!(!legacy_json_backup.exists());
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "electron-saved-workspace-roots")
+            .as_deref(),
+        Some(r#"["C:/work"]"#)
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "project-order").as_deref(),
+        Some(r#"["C:/work"]"#)
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "active-workspace-roots").as_deref(),
+        Some(r#""C:/work""#)
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "electron-workspace-root-labels")
+            .as_deref(),
+        Some(r#"{"C:/work":"Work"}"#)
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "open-in-target-preferences")
+            .as_deref(),
+        Some(r#"{"default":"current","perPath":{"C:/work":"new-window"}}"#)
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", &owner_open_targets_key).as_deref(),
+        Some(r#"{"global":"vscode","perPath":{"D:/Workspace/demo":"vscode"}}"#)
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "electron-persisted-atom-state")
+            .as_deref(),
+        Some("{}")
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", &owner_atoms_key).as_deref(),
+        Some("{}")
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "other-setting").as_deref(),
+        Some("true")
+    );
+    // Backup is a valid SQLite DB with pre-sync values.
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_backup, "global", "project-order").as_deref(),
+        Some(r#"["\\\\?\\C:\\work"]"#)
+    );
+    // Journal mode remains `delete`.
+    let journal_mode: String = Connection::open(&sqlite_path)
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(journal_mode.to_ascii_lowercase(), "delete");
+
+    // Re-syncing without changes is a no-op and does not recreate a removed backup.
+    fs::remove_file(&sqlite_backup).unwrap();
+    assert_eq!(
+        preview_global_state_workspace_roots(&sqlite_path).unwrap(),
+        0
+    );
+    assert_eq!(sync_global_state_workspace_roots(&sqlite_path).unwrap(), 0);
+    assert!(!sqlite_backup.exists());
+
+    // Pre-populate an existing non-empty `.bak` and mutate a row: second sync must overwrite `.bak`
+    // cleanly via VACUUM INTO + atomic rename and leave no `.vacuum-tmp` files behind.
+    fs::write(&sqlite_backup, b"stale non-empty backup").unwrap();
+    {
+        let connection = Connection::open(&sqlite_path).unwrap();
+        connection
+            .execute(
+                "UPDATE settings SET value = ?1 WHERE scope = 'global' AND key = 'project-order'",
+                [r#"["\\\\?\\D:\\Workspace\\second"]"#],
+            )
+            .unwrap();
+    }
+    assert_eq!(sync_global_state_workspace_roots(&sqlite_path).unwrap(), 1);
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "project-order").as_deref(),
+        Some(r#"["D:/Workspace/second"]"#)
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_backup, "global", "project-order").as_deref(),
+        Some(r#"["\\\\?\\D:\\Workspace\\second"]"#)
+    );
+    let leftover_tmp = fs::read_dir(&temp_dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .any(|entry| entry.file_name().to_string_lossy().ends_with(".vacuum-tmp"));
+    assert!(!leftover_tmp, "vacuum temp file must be cleaned up");
+
+    fs::remove_dir_all(&temp_dir).unwrap();
+}
+
+#[test]
+fn global_state_sqlite_rejects_unsupported_schema_and_never_recreates_missing_db() {
+    let temp_dir = unique_sessions_dir("global-state-sqlite-schema-guards");
+    let missing_sqlite = temp_dir.join(GLOBAL_STATE_SQLITE_FILE_NAME);
+    fs::create_dir_all(&temp_dir).unwrap();
+
+    // Missing sqlite file must return Ok(0)/empty and never create an empty DB.
+    assert_eq!(
+        preview_global_state_workspace_roots(&missing_sqlite).unwrap(),
+        0
+    );
+    assert_eq!(
+        sync_global_state_workspace_roots(&missing_sqlite).unwrap(),
+        0
+    );
+    assert!(read_pinned_thread_ids(&missing_sqlite).unwrap().is_empty());
+    let no_backup = |_: &Path| -> Result<PathBuf, String> {
+        panic!("backup requested when global state is missing")
+    };
+    assert_eq!(
+        remove_thread_ids_from_global_state(&temp_dir, &["tid-1".to_string()], no_backup).unwrap(),
+        0
+    );
+    assert!(!missing_sqlite.exists());
+
+    // Unsupported user_version > 1 must be rejected across all read/write paths.
+    let v2_sqlite = temp_dir.join("v2.sqlite");
+    create_global_state_sqlite(
+        &v2_sqlite,
+        2,
+        &[("global", "project-order", r#"["\\\\?\\C:\\work"]"#)],
+    );
+    let preview_err = preview_global_state_workspace_roots(&v2_sqlite).unwrap_err();
+    let sync_err = sync_global_state_workspace_roots(&v2_sqlite).unwrap_err();
+    let pinned_err = read_pinned_thread_ids(&v2_sqlite).unwrap_err();
+    assert!(preview_err.contains("user_version=2"), "{preview_err}");
+    assert!(sync_err.contains("user_version=2"), "{sync_err}");
+    assert!(pinned_err.contains("user_version=2"), "{pinned_err}");
+
+    // Missing `settings` table must be rejected.
+    let no_table_sqlite = temp_dir.join("no-table.sqlite");
+    Connection::open(&no_table_sqlite)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 1; CREATE TABLE other (id TEXT PRIMARY KEY);")
+        .unwrap();
+    let table_err = preview_global_state_workspace_roots(&no_table_sqlite).unwrap_err();
+    assert!(table_err.contains("settings"), "{table_err}");
+
+    // Missing required column in `settings` must be rejected.
+    let bad_columns_sqlite = temp_dir.join("bad-columns.sqlite");
+    Connection::open(&bad_columns_sqlite)
+        .unwrap()
+        .execute_batch("PRAGMA user_version = 1; CREATE TABLE settings (scope TEXT, key TEXT);")
+        .unwrap();
+    let col_err = preview_global_state_workspace_roots(&bad_columns_sqlite).unwrap_err();
+    assert!(col_err.contains("value"), "{col_err}");
+
+    // Direct sentinel row guard inside rewrite_sqlite_global_state must reject mutations and roll back.
+    let sentinel_sqlite = temp_dir.join("sentinel.sqlite");
+    create_global_state_sqlite(
+        &sentinel_sqlite,
+        1,
+        &[
+            ("global", "electron-persisted-atom-state", "{}"),
+            ("global", "electron-owner-atoms:owner-1", "{}"),
+        ],
+    );
+    let update_sentinel_err = rewrite_sqlite_global_state(
+        &sentinel_sqlite,
+        || Ok(temp_dir.join("sentinel-1.bak")),
+        |_| {
+            Ok(SqliteMutationPlan {
+                changes: 1,
+                mutations: vec![SqliteRowMutation::Update {
+                    scope: "global".to_string(),
+                    key: "electron-persisted-atom-state".to_string(),
+                    value: json!({"bad": true}),
+                }],
+            })
+        },
+    )
+    .unwrap_err();
+    let delete_sentinel_err = rewrite_sqlite_global_state(
+        &sentinel_sqlite,
+        || Ok(temp_dir.join("sentinel-2.bak")),
+        |_| {
+            Ok(SqliteMutationPlan {
+                changes: 1,
+                mutations: vec![SqliteRowMutation::Delete {
+                    scope: "global".to_string(),
+                    key: "electron-owner-atoms:owner-1".to_string(),
+                }],
+            })
+        },
+    )
+    .unwrap_err();
+    assert!(
+        update_sentinel_err.contains("哨兵行"),
+        "{update_sentinel_err}"
+    );
+    assert!(
+        delete_sentinel_err.contains("哨兵行"),
+        "{delete_sentinel_err}"
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sentinel_sqlite, "global", "electron-persisted-atom-state")
+            .as_deref(),
+        Some("{}")
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sentinel_sqlite, "global", "electron-owner-atoms:owner-1")
+            .as_deref(),
+        Some("{}")
+    );
+
+    fs::remove_dir_all(&temp_dir).unwrap();
+}
+
+#[test]
+fn pinned_thread_rollout_paths_reads_sqlite_global_and_owner_atom_orders() {
+    let root = unique_sessions_dir("pinned-rollouts-sqlite");
+    let state_db = root.join("state_5.sqlite");
+    let global_state = root.join(GLOBAL_STATE_SQLITE_FILE_NAME);
+    let p1 = root.join("custom/rollout-1.jsonl");
+    let p2 = root.join("custom/rollout-2.jsonl");
+    let p3 = root.join("custom/rollout-3.jsonl");
+    write_rollout_file(&p1, "openai", r"C:\work");
+    write_rollout_file(&p2, "openai", r"C:\work");
+    write_rollout_file(&p3, "openai", r"C:\work");
+
+    let connection = Connection::open(&state_db).unwrap();
+    connection
+        .execute_batch("CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL);")
+        .unwrap();
+    for (id, path) in [("tid-1", &p1), ("tid-2", &p2), ("tid-3", &p3)] {
+        connection
+            .execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                (id, path.to_string_lossy().to_string()),
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    create_global_state_sqlite(
+        &global_state,
+        1,
+        &[
+            ("global", "pinned-thread-ids", r#"["tid-1","tid-2"]"#),
+            (
+                "electron-owner-atoms:owner-a",
+                "app-server-pinned-thread-order-v1",
+                r#"["tid-2","tid-3"]"#,
+            ),
+            (
+                "electron-owner-atoms:owner-b",
+                "app-server-pinned-thread-order-v1",
+                r#"["tid-1"]"#,
+            ),
+            (
+                "atom",
+                "app-server-pinned-thread-order-v1",
+                r#"["tid-ignored"]"#,
+            ),
+        ],
+    );
+
+    let paths = pinned_thread_rollout_paths(&global_state, &state_db, &root).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(paths, vec![p1, p2, p3]);
+}
+
+#[test]
+fn remove_thread_ids_from_global_state_sqlite_cleans_all_scopes_and_preserves_prose_and_legacy_json(
+) {
+    let root = unique_sessions_dir("remove-thread-ids-sqlite");
+    let sqlite_path = root.join(GLOBAL_STATE_SQLITE_FILE_NAME);
+    let legacy_json = root.join(GLOBAL_STATE_FILE_NAME);
+    let backup_path = root.join("backup.sqlite");
+    let del_id = "019f0000-0000-7000-8000-0000000000aa";
+    let keep_id = "019f0000-0000-7000-8000-0000000000bb";
+    let owner_scope = "electron-owner-atoms:owner-1";
+
+    let prompt_history_value = json!({
+        del_id: [{"markdown": "deleted prompt"}],
+        keep_id: [{"markdown": format!("do not modify prose mentioning {del_id} or local:{del_id}")}]
+    })
+    .to_string();
+    let descriptions_value = json!({
+        del_id: "to remove",
+        keep_id: format!("follows up on {del_id}")
+    })
+    .to_string();
+    let assignments_value = json!({
+        del_id: {"projectKind": "local", "projectId": "proj-1"}
+    })
+    .to_string();
+    let read_state_value = json!({
+        "version": 1,
+        "unreadByIdentity": {
+            "id-1": {
+                "local:host-1": [del_id, keep_id]
+            }
+        }
+    })
+    .to_string();
+    let heartbeat_value = json!({
+        del_id: {"approvalPolicy": "never"},
+        keep_id: {"approvalPolicy": "on-request"}
+    })
+    .to_string();
+    let activity_times_value = json!({
+        format!(r#"["local","{del_id}"]"#): 1000,
+        format!(r#"["local","{keep_id}"]"#): 2000
+    })
+    .to_string();
+    let recent_files_value = json!({
+        format!(r#"["local","local:{del_id}","win32:/mnt/c/work"]"#): ["a.rs"],
+        format!(r#"["local","local:{keep_id}","win32:/mnt/c/work"]"#): ["b.rs"]
+    })
+    .to_string();
+    let migrated_pins_value = json!({
+        r"local:C:\work": [del_id, format!("local:{del_id}"), keep_id]
+    })
+    .to_string();
+    let bindings_value = json!({
+        "client-new-thread:1": del_id
+    })
+    .to_string();
+
+    let sentinel_owner_key = format!("electron-owner-atoms:{del_id}");
+    let tab_routes_del = format!("thread-tab-routes-v1:{del_id}");
+    let tab_routes_keep = format!("thread-tab-routes-v1:{keep_id}");
+    let client_id_upper = format!("thread-client-id-v1:local%3A{del_id}");
+    let client_id_lower = format!("thread-client-id-v1:local%3a{del_id}");
+    let ref_cap_del = format!("thread-reference-capability:{del_id}");
+    let search_mcp_del = format!(r#"search-mcp-context:["local","{del_id}"]"#);
+    let search_mcp_keep = format!(r#"search-mcp-context:["local","{keep_id}"]"#);
+    let viz_del = format!(r#"visualization-state-v3:["local","local:{del_id}","extra"]"#);
+
+    create_global_state_sqlite(
+        &sqlite_path,
+        1,
+        &[
+            ("global", "electron-persisted-atom-state", "{}"),
+            ("global", sentinel_owner_key.as_str(), "{}"),
+            ("global", del_id, r#"{"legacyTopLevel":true}"#),
+            (
+                "global",
+                "pinned-thread-ids",
+                &json!([format!("local:{del_id}"), keep_id]).to_string(),
+            ),
+            (
+                "global",
+                "pinnedThreadIds",
+                &json!([del_id, keep_id]).to_string(),
+            ),
+            (
+                "global",
+                "projectless-thread-ids",
+                &json!([del_id]).to_string(),
+            ),
+            (
+                "global",
+                "electron-owner-value:app-server-migrated-pinned-thread-ids-by-host:owner-1",
+                &migrated_pins_value,
+            ),
+            ("global", "thread-project-assignments", &assignments_value),
+            ("global", "electron-thread-read-state-v1", &read_state_value),
+            ("atom", "prompt-history", &prompt_history_value),
+            ("atom", tab_routes_del.as_str(), r#"{"routes":[]}"#),
+            ("atom", tab_routes_keep.as_str(), r#"{"routes":[]}"#),
+            (
+                owner_scope,
+                "app-server-pinned-thread-order-v1",
+                &json!([del_id, keep_id]).to_string(),
+            ),
+            (owner_scope, client_id_upper.as_str(), r#""client-1""#),
+            (owner_scope, client_id_lower.as_str(), r#""client-2""#),
+            (owner_scope, ref_cap_del.as_str(), "true"),
+            (owner_scope, search_mcp_del.as_str(), "null"),
+            (owner_scope, search_mcp_keep.as_str(), "null"),
+            (owner_scope, viz_del.as_str(), r#"{"state":1}"#),
+            (
+                owner_scope,
+                "heartbeat-thread-permissions-by-id",
+                &heartbeat_value,
+            ),
+            (owner_scope, "thread-descriptions-v1", &descriptions_value),
+            (
+                owner_scope,
+                "thread-user-activity-times-v1",
+                &activity_times_value,
+            ),
+            (
+                owner_scope,
+                "recent-workspace-files-v3",
+                &recent_files_value,
+            ),
+            (owner_scope, "client-thread-bindings-v1", &bindings_value),
+        ],
+    );
+
+    // Sibling legacy JSON (even invalid JSON) must be completely ignored when `.sqlite` exists.
+    let legacy_json_bytes = format!(r#"not valid json containing {del_id}"#);
+    fs::write(&legacy_json, &legacy_json_bytes).unwrap();
+
+    // Pass `local:` prefixed ID to prove variant expansion covers bare, local:, local%3A, local%3a.
+    let removed =
+        remove_thread_ids_from_global_state(&root, &[format!("local:{del_id}")], |resolved_path| {
+            assert_eq!(resolved_path, sqlite_path.as_path());
+            Ok(backup_path.clone())
+        })
+        .unwrap();
+
+    assert!(removed > 0);
+    // Legacy `.json` untouched.
+    assert_eq!(fs::read_to_string(&legacy_json).unwrap(), legacy_json_bytes);
+    // Backup is a valid SQLite snapshot containing pre-delete rows.
+    assert!(read_global_state_sqlite_row(&backup_path, "atom", &tab_routes_del).is_some());
+
+    // Sentinels preserved untouched.
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "electron-persisted-atom-state")
+            .as_deref(),
+        Some("{}")
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", &sentinel_owner_key).as_deref(),
+        Some("{}")
+    );
+
+    // Row-level deletes applied; kept sibling rows preserved.
+    assert!(read_global_state_sqlite_row(&sqlite_path, "global", del_id).is_none());
+    assert!(read_global_state_sqlite_row(&sqlite_path, "atom", &tab_routes_del).is_none());
+    assert!(read_global_state_sqlite_row(&sqlite_path, "atom", &tab_routes_keep).is_some());
+    assert!(read_global_state_sqlite_row(&sqlite_path, owner_scope, &client_id_upper).is_none());
+    assert!(read_global_state_sqlite_row(&sqlite_path, owner_scope, &client_id_lower).is_none());
+    assert!(read_global_state_sqlite_row(&sqlite_path, owner_scope, &ref_cap_del).is_none());
+    assert!(read_global_state_sqlite_row(&sqlite_path, owner_scope, &search_mcp_del).is_none());
+    assert!(read_global_state_sqlite_row(&sqlite_path, owner_scope, &search_mcp_keep).is_some());
+    assert!(read_global_state_sqlite_row(&sqlite_path, owner_scope, &viz_del).is_none());
+
+    // Array rows updated (including emptied row staying as `[]`).
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "pinned-thread-ids").as_deref(),
+        Some(json!([keep_id]).to_string().as_str())
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "pinnedThreadIds").as_deref(),
+        Some(json!([keep_id]).to_string().as_str())
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "projectless-thread-ids").as_deref(),
+        Some("[]")
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(
+            &sqlite_path,
+            owner_scope,
+            "app-server-pinned-thread-order-v1"
+        )
+        .as_deref(),
+        Some(json!([keep_id]).to_string().as_str())
+    );
+    assert_eq!(
+        read_global_state_sqlite_row(
+            &sqlite_path,
+            "global",
+            "electron-owner-value:app-server-migrated-pinned-thread-ids-by-host:owner-1"
+        )
+        .as_deref(),
+        Some(json!({ r"local:C:\work": [keep_id] }).to_string().as_str())
+    );
+
+    // Container rows updated (emptied row stays as `{}`; non-key prose values untouched).
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, "global", "thread-project-assignments")
+            .as_deref(),
+        Some("{}")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &read_global_state_sqlite_row(&sqlite_path, "global", "electron-thread-read-state-v1")
+                .unwrap()
+        )
+        .unwrap(),
+        json!({
+            "version": 1,
+            "unreadByIdentity": { "id-1": { "local:host-1": [keep_id] } }
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &read_global_state_sqlite_row(&sqlite_path, "atom", "prompt-history").unwrap()
+        )
+        .unwrap(),
+        json!({
+            keep_id: [{"markdown": format!("do not modify prose mentioning {del_id} or local:{del_id}")}]
+        })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &read_global_state_sqlite_row(&sqlite_path, owner_scope, "thread-descriptions-v1")
+                .unwrap()
+        )
+        .unwrap(),
+        json!({ keep_id: format!("follows up on {del_id}") })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &read_global_state_sqlite_row(
+                &sqlite_path,
+                owner_scope,
+                "heartbeat-thread-permissions-by-id"
+            )
+            .unwrap()
+        )
+        .unwrap(),
+        json!({ keep_id: {"approvalPolicy": "on-request"} })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &read_global_state_sqlite_row(
+                &sqlite_path,
+                owner_scope,
+                "thread-user-activity-times-v1"
+            )
+            .unwrap()
+        )
+        .unwrap(),
+        json!({ format!(r#"["local","{keep_id}"]"#): 2000 })
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &read_global_state_sqlite_row(&sqlite_path, owner_scope, "recent-workspace-files-v3")
+                .unwrap()
+        )
+        .unwrap(),
+        json!({ format!(r#"["local","local:{keep_id}","win32:/mnt/c/work"]"#): ["b.rs"] })
+    );
+    // Non-key string value in `client-thread-bindings-v1` must not be modified.
+    assert_eq!(
+        read_global_state_sqlite_row(&sqlite_path, owner_scope, "client-thread-bindings-v1")
+            .as_deref(),
+        Some(bindings_value.as_str())
+    );
+
+    // Calling again with same ID is a no-op and does not invoke backup_path.
+    let second = remove_thread_ids_from_global_state(
+        &root,
+        &[del_id.to_string()],
+        |_| -> Result<PathBuf, String> { panic!("backup must not run on no-op") },
+    )
+    .unwrap();
+    assert_eq!(second, 0);
+
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn remove_thread_ids_from_global_state_falls_back_to_json_when_sqlite_absent() {
+    let root = unique_sessions_dir("remove-thread-ids-json-fallback");
+    fs::create_dir_all(&root).unwrap();
+    let json_path = root.join(GLOBAL_STATE_FILE_NAME);
+    let backup_path = root.join("backup.json");
+    let original = json!({
+        "pinned-thread-ids": ["local:del-1", "keep-1"],
+        "prompt-history": {
+            "del-1": [{"markdown": "gone"}],
+            "keep-1": [{"markdown": "mentions del-1 in text"}]
+        }
+    })
+    .to_string();
+    fs::write(&json_path, &original).unwrap();
+
+    let removed =
+        remove_thread_ids_from_global_state(&root, &["del-1".to_string()], |resolved_path| {
+            assert_eq!(resolved_path, json_path.as_path());
+            Ok(backup_path.clone())
+        })
+        .unwrap();
+    let updated: Value = serde_json::from_str(&fs::read_to_string(&json_path).unwrap()).unwrap();
+    let backed_up = fs::read_to_string(&backup_path).unwrap();
+
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(removed, 2);
+    assert_eq!(backed_up, original);
+    assert_eq!(
+        updated,
+        json!({
+            "pinned-thread-ids": ["keep-1"],
+            "prompt-history": {
+                "keep-1": [{"markdown": "mentions del-1 in text"}]
+            }
+        })
+    );
+}

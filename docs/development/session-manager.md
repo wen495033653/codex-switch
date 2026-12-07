@@ -1,6 +1,6 @@
 # 会话管理与会话同步的文件读写
 
-范围：`src-tauri/src/session_manager/`（归档、永久删除、导入导出、预览、旧版数据迁移），以及 `src-tauri/src/codex_sessions/` 中读写 rollout、`state_5.sqlite`、`.codex-global-state.json` 的部分。Codex 的结束与重启流程见 [codex-restart.md](codex-restart.md)。读写会话数据仍须先拿 `codex_sessions::lock_codex_session_io(...)`（见 CONTRIBUTING.md）。
+范围：`src-tauri/src/session_manager/`（归档、永久删除、导入导出、预览、旧版数据迁移），以及 `src-tauri/src/codex_sessions/` 中读写 rollout、`state_5.sqlite`、`.codex-global-state.sqlite` / `.codex-global-state.json` 的部分。Codex 的结束与重启流程见 [codex-restart.md](codex-restart.md)。读写会话数据仍须先拿 `codex_sessions::lock_codex_session_io(...)`（见 CONTRIBUTING.md）。
 
 ## 当前行为
 
@@ -15,8 +15,8 @@
 同一把 I/O 锁内分三个阶段：
 
 1. 文件移动，全部可逆：普通移动用 `rename`；“修改 ID”先写一份改了 ID 的副本，原文件保留；“覆盖”先把目标改名为备份。计划阶段认为空闲、执行时却已存在的目标不会被替换，记为失败。
-2. 一个 state DB 事务（`state_db::apply_status_moves_to_state_db`）：先删除被覆盖会话的行及其子表行，再更新每个移动行的 `archived`、`archived_at`、`rollout_path`；“修改 ID”时同一事务内把子表（`thread_dynamic_tools`、`thread_goals`、`thread_spawn_edges`、`stage1_outputs`、`agent_job_items`）引用的 thread id 一起改掉。整批只备份一次数据库；这些会话在 `threads` 和子表里都没有行时，不备份也不开事务。
-3. 事务成功后才做不可逆清理：删除“修改 ID”的原文件和覆盖备份、清理空目录，再清理 `.codex-global-state.json` 里被覆盖会话的 id。
+2. 一个 state DB 事务（`state_db::apply_status_moves_to_state_db`）：先删除被覆盖会话的行及其子表行，再更新每个移动行的 `archived`、`archived_at`、`rollout_path`；“修改 ID”时同一事务内把关联表（`thread_dynamic_tools`、`thread_attachments`、`guardian_review_feedback`、`thread_read_receipts`、`thread_goals`、`thread_spawn_edges`、`stage1_outputs`、`session_model_ids`、`agent_job_items`、`threads.attached_thread_parent_id`）引用的 thread/session id 一起改掉。整批只备份一次数据库；这些会话在 `threads` 和子表里都没有行时，不备份也不开事务。
+3. 事务成功后才做不可逆清理：删除“修改 ID”的原文件和覆盖备份、清理空目录，再清理 `.codex-global-state.sqlite`（缺失时回退 `.codex-global-state.json`）里被覆盖会话的 id。
 
 - DB 失败（打不开、缺 `threads` 表或缺 `id/archived/archived_at/rollout_path` 列、SQLite 报错）时，按相反顺序撤销第 1 阶段的全部移动，返回 `ok=false`，`message` 写明原因和撤销结果（撤销失败会逐个列出路径）。state DB 不存在视为无需同步。
 - 第 3 阶段的清理失败（包括 global state）进入 `errors`，`ok=false`，`message` 带上原因；此时数据库已提交，文件已在新位置。
@@ -57,12 +57,12 @@ state DB 有该路径的行时不再解析会话文件；只有没有行时才�
 ### 永久删除（`delete.rs` / `codex_app_server.rs`）
 
 - 普通和归档会话用列表返回的 thread ID，在会话 I/O 锁内通过同一 Codex Desktop app-server 调用官方 `thread/delete`。rollout、SQLite 和 `session_index.jsonl` 由官方自行清理，不直接删文件绕过它的 fork 历史依赖与子代理处理。没有回收站或撤销；升级不改旧版本留下的 `session-manager/deleted-sessions/`。
-- Codex 先返回 RPC 结果，再发 `thread/deleted`；关联子代理先通知，所选根会话最后通知。同批选中已级联删除的会话时不重复发请求。删除数只统计收到通知的已选会话；收到通知的全部 ID（含子代理）一起从 `.codex-global-state.json` 清理。仅收到 RPC 成功结果但未收到删除通知，不计为成功。
+- Codex 先返回 RPC 结果，再发 `thread/deleted`；关联子代理先通知，所选根会话最后通知。同批选中已级联删除的会话时不重复发请求。删除数只统计收到通知的已选会话；收到通知的全部 ID（含子代理）一起从 `.codex-global-state.sqlite`（缺失时回退 `.codex-global-state.json`）清理。仅收到 RPC 成功结果但未收到删除通知，不计为成功。
 - 单项错误保留 RPC 原因并继续批量操作；应用状态清理失败也返回 `ok=false` 及原始错误，不把已删除内容说成仍可恢复。旧版 Codex 不识别命令时原样报告，不退回本地文件删除。
 
 ### state DB 备份
 
-一批归档 / 取消归档在实际有行改动时，事务前通过 `state_db::backup_state_database_with_reason` 做一次 `VACUUM INTO`。永久删除的数据库写入由官方 app-server 处理，Codex Switch 不另做数据库快照；`.codex-global-state.json` 的原有元数据备份仍保留。
+一批归档 / 取消归档在实际有行改动时，事务前通过 `state_db::backup_state_database_with_reason` 做一次 `VACUUM INTO`。永久删除的数据库写入由官方 app-server 处理，Codex Switch 不另做数据库快照；global state（`.codex-global-state.sqlite` / `.codex-global-state.json`）的原有元数据备份仍保留。
 
 ### 预览的单行查找（`catalog::current_state_conversation_for_path`）
 
@@ -75,9 +75,12 @@ state DB 有该路径的行时不再解析会话文件；只有没有行时才�
 - `rollouts::update_rollout_provider_line`：不含 `"model_provider"` 也不含 `"session_meta"` 字面量的行直接跳过 JSON 解析。
 - “最近 50 个 rollout”的选择没有改（见下方决策）。
 
-### `.codex-global-state.json` 的改写（`codex_sessions::rewrite_global_state_file`）
+### global state 的改写（`codex_sessions::global_state`）
 
-唯一的改写实现，会话同步（规范化工作区路径）和会话管理（删除被删/被覆盖会话的 id）都经过它：读取并解析 → 调用方修改 → 有改动时先把原文写到调用方指定的备份位置 → 仅在文件仍存在时原地改写；读写之间文件被删除则报错，不重新创建。备份位置保持原样：同步写同目录的 `.codex-global-state.json.bak`（每次覆盖），会话管理写数据目录 `session-manager/backups/<reason>/`（每次新文件，且无改动时不再创建该目录）。2026-09-23 起改写用 `atomic_file::write_file_atomically` 原子替换（写入前确认文件仍存在），写到一半崩溃不再留下截断的 global state；“确认存在”与替换之间仍有极短窗口，文件恰在此时被删会被重新写出。
+会话同步（规范化工作区路径、读取 pinned thread）与会话管理（`codex_sessions::remove_thread_ids_from_global_state`，清理被删/被覆盖会话 id）共享同一套 global state 入口：目录内存在 `.codex-global-state.sqlite` 时优先且仅读写该 SQLite 数据库（不触碰遗留 `.codex-global-state.json`），缺失 `.sqlite` 时回退 `.codex-global-state.json`（兼容旧版与多开实例）。
+
+- **SQLite 路径**：打开时不带 `SQLITE_OPEN_CREATE`、不修改 `journal_mode`，校验 `PRAGMA user_version <= 1` 与 `settings(scope, key, value)` 结构；先在事务外规划变更，无变更不建备份目录也不拿写锁；有变更时在事务外经临时文件执行 `VACUUM main INTO` 并原子替换备份（同步写同目录 `.codex-global-state.sqlite.bak`，会话管理写数据目录 `session-manager/backups/<reason>/`），随后在 `BEGIN IMMEDIATE` 事务内重新规划并执行紧凑 JSON 更新或行级删除，强制禁止改写或删除 `('global', 'electron-persisted-atom-state')` 与 `('global', 'electron-owner-atoms:*')` 哨兵行。
+- **JSON 回退路径**：经 `rewrite_global_state_file` 读取并解析 → 修改 → 有改动时先把原文写到备份位置（同目录 `.codex-global-state.json.bak` 或数据目录 `session-manager/backups/<reason>/`）→ 仅在文件仍存在时经 `atomic_file::write_file_atomically` 原子替换；读写之间文件被删除则报错，不重新创建。
 
 ### 错误日志
 

@@ -1,5 +1,5 @@
 use super::{
-    global_state::to_desktop_workspace_path,
+    global_state::{read_pinned_thread_ids, to_desktop_workspace_path},
     support::{global_state_path, provider_log_value, state_db_path},
 };
 use crate::{
@@ -69,23 +69,7 @@ pub(super) fn pinned_thread_rollout_paths(
         return Ok(Vec::new());
     }
 
-    let content = fs::read_to_string(global_state).map_err(|err| {
-        format!(
-            "读取 Codex global state 失败 {}: {err}",
-            global_state.display()
-        )
-    })?;
-    let state: Value = serde_json::from_str(&content).map_err(|err| {
-        format!(
-            "解析 Codex global state 失败 {}: {err}",
-            global_state.display()
-        )
-    })?;
-    let pinned_thread_ids = state
-        .get("pinned-thread-ids")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+    let pinned_thread_ids = read_pinned_thread_ids(global_state)?;
     if pinned_thread_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -106,11 +90,7 @@ pub(super) fn pinned_thread_rollout_paths(
 
     let mut paths = Vec::new();
     for thread_id in pinned_thread_ids {
-        let thread_id = thread_id.as_str().unwrap_or("").trim();
-        if thread_id.is_empty() {
-            continue;
-        }
-        match statement.query_row([thread_id], |row| row.get::<_, String>(0)) {
+        match statement.query_row([thread_id.as_str()], |row| row.get::<_, String>(0)) {
             Ok(path) if !path.trim().is_empty() => {
                 paths.push(state_thread_rollout_path(codex_home, &path))
             }

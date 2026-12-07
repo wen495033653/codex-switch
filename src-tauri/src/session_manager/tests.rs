@@ -2249,19 +2249,36 @@ fn session_index_skips_non_utf8_lines_and_keeps_reading() {
 
 #[test]
 fn global_state_cleanup_removes_pinned_thread_ids() {
-    let mut value = json!({
-        "pinned-thread-ids": ["keep", "remove"],
-        "nested": {
-            "pinnedThreadIds": ["remove", "keep"],
-            "remove": { "title": "old" },
-            "keep": { "title": "current" }
-        }
-    });
-    let ids = HashSet::from(["remove"]);
+    let root = temp_path("global-state-cleanup-pinned");
+    fs::create_dir_all(&root).unwrap();
+    let path = root.join(".codex-global-state.json");
+    fs::write(
+        &path,
+        json!({
+            "pinned-thread-ids": ["keep", "local:remove"],
+            "nested": {
+                "pinnedThreadIds": ["remove", "keep"],
+                "remove": { "title": "old" },
+                "keep": { "title": "current" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let reason = format!(
+        "gs-pinned-test-{}",
+        root.file_name().unwrap().to_string_lossy()
+    );
+    let backup_dir = session_manager_data_dir()
+        .unwrap()
+        .join("backups")
+        .join(sanitize_backup_reason(&reason));
 
-    let removed = remove_matching_object_keys(&mut value, &ids);
+    remove_from_global_state(&root, &["remove".to_string()], &reason).unwrap();
+    let value: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    fs::remove_dir_all(&backup_dir).unwrap();
+    fs::remove_dir_all(&root).unwrap();
 
-    assert_eq!(removed, 3);
     assert_eq!(value["pinned-thread-ids"], json!(["keep"]));
     assert_eq!(value["nested"]["pinnedThreadIds"], json!(["keep"]));
     assert!(value["nested"].get("remove").is_none());
@@ -2715,4 +2732,325 @@ fn per_session_failures_in_a_report_are_logged() {
         entry["details"]["event"] == "session_manager_delete_error"
             && entry["details"]["details"]["root"] == "C:/root-under-test"
     }));
+}
+
+#[test]
+fn global_state_sqlite_cleanup_uses_vacuum_backup_and_cleans_local_variants_on_status_overwrite() {
+    let root = temp_path("global-state-sqlite-status-overwrite");
+    let session_id = "019f1000-0000-7000-8000-000000000001";
+    let overwritten_id = "019f1000-0000-7000-8000-000000000002";
+    let file_name = session_file_name(session_id);
+    let active_relative = PathBuf::from("sessions/2026/05/13").join(&file_name);
+    let active_path = write_test_session(&root, &active_relative, session_id, "winner");
+    let archived_path = write_test_session(
+        &root,
+        &PathBuf::from("archived_sessions").join(&file_name),
+        overwritten_id,
+        "overwritten",
+    );
+
+    let connection = create_current_state_db(&root);
+    connection
+        .execute_batch(
+            "CREATE TABLE session_model_ids (
+                session_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                external_key TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+                initial_state TEXT,
+                PRIMARY KEY (session_id, kind, external_key),
+                UNIQUE (session_id, kind, ordinal)
+            );",
+        )
+        .unwrap();
+    for (id, path) in [(session_id, &active_path), (overwritten_id, &archived_path)] {
+        connection
+            .execute(
+                "INSERT INTO threads (id, rollout_path) VALUES (?1, ?2)",
+                params![id, path.to_string_lossy()],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO session_model_ids (session_id, kind, external_key, ordinal, initial_state)
+                 VALUES (?1, 'file', 'k1', 0, '{}')",
+                [id],
+            )
+            .unwrap();
+    }
+    drop(connection);
+
+    let global_sqlite = root.join(".codex-global-state.sqlite");
+    {
+        let gs = Connection::open(&global_sqlite).unwrap();
+        gs.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             PRAGMA user_version = 1;
+             CREATE TABLE settings (
+                 scope TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 PRIMARY KEY (scope, key)
+             ) WITHOUT ROWID;",
+        )
+        .unwrap();
+        gs.execute(
+            "INSERT INTO settings (scope, key, value) VALUES ('global', 'pinned-thread-ids', ?1)",
+            [json!([format!("local:{overwritten_id}"), session_id]).to_string()],
+        )
+        .unwrap();
+        gs.execute(
+            "INSERT INTO settings (scope, key, value) VALUES ('electron-owner-atoms:owner-1', ?1, '\"c1\"')",
+            [format!("thread-client-id-v1:local%3A{overwritten_id}")],
+        )
+        .unwrap();
+    }
+
+    let result = set_conversation_status_impl(
+        root.to_string_lossy().to_string(),
+        vec![path_to_slash(&active_relative)],
+        "archived".to_string(),
+        Some("overwrite".to_string()),
+    )
+    .unwrap();
+
+    let state_conn = Connection::open(root.join("state_5.sqlite")).unwrap();
+    let remaining_model_ids: Vec<String> = state_conn
+        .prepare("SELECT session_id FROM session_model_ids ORDER BY session_id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    drop(state_conn);
+
+    let gs = Connection::open(&global_sqlite).unwrap();
+    let pinned_after: String = gs
+        .query_row(
+            "SELECT value FROM settings WHERE scope = 'global' AND key = 'pinned-thread-ids'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let client_row_count: i64 = gs
+        .query_row(
+            "SELECT COUNT(*) FROM settings WHERE scope = 'electron-owner-atoms:owner-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    drop(gs);
+
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(remaining_model_ids, vec![session_id.to_string()]);
+    assert_eq!(pinned_after, json!([session_id]).to_string());
+    assert_eq!(client_row_count, 0);
+}
+
+#[test]
+fn status_modify_id_renames_session_model_ids_rows() {
+    let root = temp_path("status-modify-id-session-model-ids");
+    let session_id = "019f1000-0000-7000-8000-000000000010";
+    let file_name = session_file_name(session_id);
+    let active_relative = PathBuf::from("sessions/2026/05/13").join(&file_name);
+    let active_path = write_test_session(&root, &active_relative, session_id, "modify-model-ids");
+    write_test_session(
+        &root,
+        &PathBuf::from("archived_sessions").join(&file_name),
+        "019f1000-0000-7000-8000-000000000011",
+        "existing-archived",
+    );
+
+    let connection = create_current_state_db(&root);
+    connection
+        .execute_batch(
+            "CREATE TABLE session_model_ids (
+                session_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                external_key TEXT NOT NULL,
+                ordinal INTEGER NOT NULL CHECK (ordinal >= 0),
+                initial_state TEXT,
+                PRIMARY KEY (session_id, kind, external_key),
+                UNIQUE (session_id, kind, ordinal)
+            );",
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO threads (id, rollout_path, title) VALUES (?1, ?2, 'modify')",
+            params![session_id, active_path.to_string_lossy()],
+        )
+        .unwrap();
+    connection
+        .execute(
+            "INSERT INTO session_model_ids (session_id, kind, external_key, ordinal, initial_state)
+             VALUES (?1, 'file', 'doc-a', 0, '{}')",
+            [session_id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let result = set_conversation_status_impl(
+        root.to_string_lossy().to_string(),
+        vec![path_to_slash(&active_relative)],
+        "archived".to_string(),
+        Some("modify_id".to_string()),
+    )
+    .unwrap();
+
+    let connection = Connection::open(root.join("state_5.sqlite")).unwrap();
+    let new_id: String = connection
+        .query_row("SELECT id FROM threads", [], |row| row.get(0))
+        .unwrap();
+    let model_id_owner: String = connection
+        .query_row("SELECT session_id FROM session_model_ids", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    drop(connection);
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(result["ok"], true, "{result}");
+    assert_ne!(new_id, session_id);
+    assert_eq!(model_id_owner, new_id);
+}
+
+#[test]
+fn global_state_sqlite_cleanup_writes_vacuum_backup_in_data_dir_only_when_changed() {
+    let root = temp_path("global-state-sqlite-data-dir-backup");
+    fs::create_dir_all(&root).unwrap();
+    let sqlite_path = root.join(".codex-global-state.sqlite");
+    {
+        let conn = Connection::open(&sqlite_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             PRAGMA user_version = 1;
+             CREATE TABLE settings (
+                 scope TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 PRIMARY KEY (scope, key)
+             ) WITHOUT ROWID;
+             INSERT INTO settings VALUES ('global', 'pinned-thread-ids', '[\"keep\",\"remove\"]');",
+        )
+        .unwrap();
+    }
+    let reason = format!(
+        "gs-sqlite-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+            % 1_000_000_000
+    );
+    let backup_dir = session_manager_data_dir()
+        .unwrap()
+        .join("backups")
+        .join(sanitize_backup_reason(&reason));
+
+    remove_from_global_state(&root, &["missing".to_string()], &reason).unwrap();
+    let dir_after_noop = backup_dir.exists();
+    remove_from_global_state(&root, &["remove".to_string()], &reason).unwrap();
+
+    let backup_files = fs::read_dir(&backup_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(backup_files.len(), 1);
+    assert!(backup_files[0]
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .starts_with(".codex-global-state.sqlite.bak.context-manager-"));
+    let backup_pinned: String = Connection::open(&backup_files[0])
+        .unwrap()
+        .query_row(
+            "SELECT value FROM settings WHERE scope = 'global' AND key = 'pinned-thread-ids'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let live_pinned: String = Connection::open(&sqlite_path)
+        .unwrap()
+        .query_row(
+            "SELECT value FROM settings WHERE scope = 'global' AND key = 'pinned-thread-ids'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    fs::remove_dir_all(&backup_dir).unwrap();
+    fs::remove_dir_all(&root).unwrap();
+
+    assert!(!dir_after_noop);
+    assert_eq!(backup_pinned, r#"["keep","remove"]"#);
+    assert_eq!(live_pinned, r#"["keep"]"#);
+}
+
+#[test]
+fn permanent_delete_cleans_sqlite_global_state_and_preserves_refused_ids() {
+    let root = temp_path("permanent-delete-sqlite");
+    fs::create_dir_all(&root).unwrap();
+    let sqlite_path = root.join(".codex-global-state.sqlite");
+    {
+        let conn = Connection::open(&sqlite_path).unwrap();
+        conn.execute_batch(
+            "PRAGMA journal_mode = DELETE;
+             PRAGMA user_version = 1;
+             CREATE TABLE settings (
+                 scope TEXT NOT NULL,
+                 key TEXT NOT NULL,
+                 value TEXT NOT NULL,
+                 PRIMARY KEY (scope, key)
+             ) WITHOUT ROWID;
+             INSERT INTO settings VALUES ('global', 'electron-persisted-atom-state', '{}');
+             INSERT INTO settings VALUES ('global', 'pinned-thread-ids', '[\"local:deleted-id\",\"refused-id\"]');
+             INSERT INTO settings VALUES ('electron-owner-atoms:owner-1', 'thread-client-id-v1:local%3Adeleted-id', '\"c1\"');
+             INSERT INTO settings VALUES ('electron-owner-atoms:owner-1', 'thread-client-id-v1:local%3Arefused-id', '\"c2\"');",
+        )
+        .unwrap();
+    }
+
+    let result = finish_delete(
+        &root,
+        ThreadDeleteBatch {
+            deleted: 1,
+            removed_ids: HashSet::from(["deleted-id".to_string()]),
+            errors: vec![
+                "会话 refused-id: code -32600: forked history still references it".to_string(),
+            ],
+        },
+    );
+
+    let conn = Connection::open(&sqlite_path).unwrap();
+    let pinned: String = conn
+        .query_row(
+            "SELECT value FROM settings WHERE scope = 'global' AND key = 'pinned-thread-ids'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let owner_keys: Vec<String> = conn
+        .prepare(
+            "SELECT key FROM settings WHERE scope = 'electron-owner-atoms:owner-1' ORDER BY key",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    drop(conn);
+    fs::remove_dir_all(&root).unwrap();
+
+    assert_eq!(result["ok"], false, "{result}");
+    assert_eq!(result["report"]["deleted"], 1);
+    assert_eq!(result["report"]["failed"], 1);
+    assert!(result["report"]["global_state_error"].is_null(), "{result}");
+    assert_eq!(pinned, r#"["refused-id"]"#);
+    assert_eq!(
+        owner_keys,
+        vec!["thread-client-id-v1:local%3Arefused-id".to_string()]
+    );
 }

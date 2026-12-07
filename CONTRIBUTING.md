@@ -43,7 +43,7 @@ CI 会跑同样的检查，Rust 部分在 Windows 和 macOS 上各跑一遍。�
 
 ## 一条硬性规则：改会话文件要先加锁
 
-读写 Codex 会话数据（会话文件、`session_index.jsonl`、`state_5.sqlite`、`.codex-global-state.json`）的代码，必须先拿到 `codex_sessions::lock_codex_session_io(...)`，包括导入、归档、取消归档。否则会和后台的会话同步互相覆盖。回写会话文件时只写已存在的文件，不要把刚被删除或移动的会话重新创建出来。
+读写 Codex 会话数据（会话文件、`session_index.jsonl`、`state_5.sqlite`、`.codex-global-state.sqlite` / `.codex-global-state.json`）的代码，必须先拿到 `codex_sessions::lock_codex_session_io(...)`，包括导入、归档、取消归档。否则会和后台的会话同步互相覆盖。回写会话文件时只写已存在的文件，不要把刚被删除或移动的会话重新创建出来。
 
 ## 提 PR
 

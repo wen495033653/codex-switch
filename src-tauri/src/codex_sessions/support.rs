@@ -1,14 +1,24 @@
 use crate::paths::{codex_dir, codex_state_db_path};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(super) const GLOBAL_STATE_FILE_NAME: &str = ".codex-global-state.json";
+pub(super) const GLOBAL_STATE_SQLITE_FILE_NAME: &str = ".codex-global-state.sqlite";
 
 pub(super) fn state_db_path() -> Result<PathBuf, String> {
     codex_state_db_path()
 }
 
+pub(super) fn resolve_global_state_path_for_root(root: &Path) -> PathBuf {
+    let sqlite_path = root.join(GLOBAL_STATE_SQLITE_FILE_NAME);
+    if sqlite_path.exists() {
+        sqlite_path
+    } else {
+        root.join(GLOBAL_STATE_FILE_NAME)
+    }
+}
+
 pub(super) fn global_state_path() -> Result<PathBuf, String> {
-    Ok(codex_dir()?.join(GLOBAL_STATE_FILE_NAME))
+    Ok(resolve_global_state_path_for_root(&codex_dir()?))
 }
 
 pub(super) fn provider_log_value(provider: &str) -> String {

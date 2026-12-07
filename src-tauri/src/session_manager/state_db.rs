@@ -749,6 +749,11 @@ const THREAD_REFERENCE_TABLES: &[ThreadRefTable] = &[
         on_delete: ThreadRefDelete::DeleteRows,
     },
     ThreadRefTable {
+        table: "session_model_ids",
+        columns: &["session_id"],
+        on_delete: ThreadRefDelete::DeleteRows,
+    },
+    ThreadRefTable {
         table: "agent_job_items",
         columns: &["assigned_thread_id"],
         on_delete: ThreadRefDelete::ClearColumns,

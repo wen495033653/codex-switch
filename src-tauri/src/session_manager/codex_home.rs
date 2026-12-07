@@ -3,13 +3,13 @@ use super::{
     util::{dedupe_strings, first_non_empty, non_empty},
 };
 use crate::{
-    app_log::log_event, codex_sessions::rewrite_global_state_file, json_util::raw_string_field,
-    paths::codex_dir,
+    app_log::log_event, codex_sessions::remove_thread_ids_from_global_state,
+    json_util::raw_string_field, paths::codex_dir,
 };
 use serde_json::{json, Value};
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     io::{self, BufRead, BufReader},
     path::{Component, Path, PathBuf},
@@ -31,48 +31,8 @@ pub(super) fn remove_from_global_state(
     if ids.is_empty() {
         return Ok(());
     }
-    let path = root.join(".codex-global-state.json");
-    let id_set: HashSet<&str> = ids.iter().map(String::as_str).collect();
-    rewrite_global_state_file(
-        &path,
-        || reason_backup_path(&path, reason),
-        |value| remove_matching_object_keys(value, &id_set),
-    )?;
+    remove_thread_ids_from_global_state(root, ids, |path| reason_backup_path(path, reason))?;
     Ok(())
-}
-
-pub(super) fn remove_matching_object_keys(value: &mut Value, ids: &HashSet<&str>) -> usize {
-    match value {
-        Value::Object(map) => {
-            let keys = map
-                .keys()
-                .filter(|key| ids.contains(key.as_str()))
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut removed = 0usize;
-            for key in keys {
-                map.remove(&key);
-                removed += 1;
-            }
-            for (key, value) in map.iter_mut() {
-                if matches!(key.as_str(), "pinned-thread-ids" | "pinnedThreadIds") {
-                    if let Value::Array(items) = value {
-                        let before = items.len();
-                        items.retain(|item| item.as_str().is_none_or(|id| !ids.contains(id)));
-                        removed += before.saturating_sub(items.len());
-                    }
-                } else {
-                    removed += remove_matching_object_keys(value, ids);
-                }
-            }
-            removed
-        }
-        Value::Array(items) => items
-            .iter_mut()
-            .map(|item| remove_matching_object_keys(item, ids))
-            .sum(),
-        _ => 0,
-    }
 }
 
 pub(super) fn resolve_codex_root(root: Option<&str>) -> Result<PathBuf, String> {

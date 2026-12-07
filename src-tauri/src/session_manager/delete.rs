@@ -1,7 +1,5 @@
 use super::{
-    codex_home::{
-        remove_from_global_state, resolve_codex_root, session_id_variants, validate_codex_root,
-    },
+    codex_home::{remove_from_global_state, resolve_codex_root, validate_codex_root},
     util::dedupe_strings,
 };
 use crate::{
@@ -39,11 +37,8 @@ pub(super) fn finish_delete(root: &Path, batch: ThreadDeleteBatch) -> Value {
     let global_state_error = if removed_ids.is_empty() {
         None
     } else {
-        let mut ids = removed_ids
-            .iter()
-            .flat_map(|id| session_id_variants(id))
-            .collect();
-        dedupe_strings(&mut ids);
+        let mut ids: Vec<String> = removed_ids.into_iter().collect();
+        ids.sort();
         remove_from_global_state(root, &ids, "delete").err()
     };
 
