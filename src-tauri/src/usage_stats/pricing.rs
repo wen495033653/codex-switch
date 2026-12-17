@@ -5,7 +5,7 @@ pub(super) const PRICING_SOURCE: &str = "https://developers.openai.com/api/docs/
 /// The day the table below was copied from `PRICING_SOURCE`. Costs are fixed when a record is
 /// stored, so a later table change leaves priced records as they are; records stored without a
 /// price are priced once against each new table (`db::pending_reprice`).
-pub(super) const PRICING_UPDATED_AT: &str = "2026-11-23";
+pub(super) const PRICING_UPDATED_AT: &str = "2026-12-17";
 
 /// "Short context: ≤272K input tokens, long context: >272K input tokens", judged per request.
 pub(super) const LONG_CONTEXT_THRESHOLD_TOKENS: u64 = 272_000;
@@ -83,20 +83,27 @@ const fn prices(
     }
 }
 
+// Astra 6.3 shares 6.2's Standard and Fast prices, but only 6.2 supports Ultrafast.
+const ASTRA_6_2: ModelPrice = ModelPrice {
+    model: "gpt-6.2-astra",
+    long_context_priced: true,
+    standard: TierPrices {
+        short_context: prices(8.0, 0.4, Some(10.0), 40.0),
+        long_context: Some(prices(16.0, 0.8, Some(20.0), 60.0)),
+    },
+    fast: TierPrices {
+        short_context: prices(16.0, 0.8, Some(20.0), 80.0),
+        long_context: Some(prices(32.0, 1.6, Some(40.0), 120.0)),
+    },
+};
+
 /// Standard and Fast mode tables of `PRICING_SOURCE`, USD per 1M tokens, with 30-minute cache writes.
 const MODEL_PRICES: &[ModelPrice] = &[
     ModelPrice {
-        model: "gpt-6.2-astra",
-        long_context_priced: true,
-        standard: TierPrices {
-            short_context: prices(8.0, 0.4, Some(10.0), 40.0),
-            long_context: Some(prices(16.0, 0.8, Some(20.0), 60.0)),
-        },
-        fast: TierPrices {
-            short_context: prices(16.0, 0.8, Some(20.0), 80.0),
-            long_context: Some(prices(32.0, 1.6, Some(40.0), 120.0)),
-        },
+        model: "gpt-6.3-astra",
+        ..ASTRA_6_2
     },
+    ASTRA_6_2,
     ModelPrice {
         model: "gpt-6.2-sol",
         long_context_priced: true,

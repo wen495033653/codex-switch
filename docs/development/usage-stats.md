@@ -94,6 +94,8 @@
 
 此外，任何时候重读到一条未定价的已存记录（分叉副本、被改写的文件），都会按当前价格表走第 3 步。
 
+**2026-12-17 价格表。** 按 [OpenAI API 价目表](https://developers.openai.com/api/docs/pricing.md)补入 `gpt-6.3-astra`。Standard 和 Fast 与 GPT-6.2 Astra 同价，API 输入超过 272,000 token 时整次请求使用长上下文价。两者保留独立的模型 ID，[GPT-6.3 Astra 不支持 Ultrafast](https://developers.openai.com/api/docs/models/gpt-6.3-astra)。旧记录按上述规则补价，已定价的费用不变。
+
 **2026-11-18 价格表。** 补入 [OpenAI API 官方价](https://developers.openai.com/api/docs/pricing#flagship-models)的 GPT-6.2 Astra、GPT-6.2 Sol、GPT-6.1 Terra，支持已有的 Standard / Fast 档位及 API 长上下文。标准档短上下文（美元 / 百万 token，顺序为输入、缓存读取、30 分钟缓存写入、输出）分别是 `8 / 0.40 / 10 / 40`、`2 / 0.10 / 2.50 / 10`、`1 / 0.05 / 1.25 / 5`。
 
 **2026-11-23 超快档。** 按 [OpenAI Ultrafast 价目表](https://developers.openai.com/api/docs/pricing.md#ultrafast-pricing-data)，GPT-6.2 Sol 和 GPT-6.2 Astra 在 2027-03-01 08:00 UTC 之前按同一上下文标准价的 3 倍估算，之后（含该时刻）按 6 倍；GPT-6.1 Sol 和 GPT-6 Astra 均按 6 倍。历史补价用**响应发生时间**，不取打开账单的时间。例如促销期订阅 Sol 的新增输入、缓存命中、输出分别为每百万 token $6、$0.30、$30；一条新增 255、命中 247,168、输出 327 的请求估算为 $0.0854904。这里估算的是用量的美元等值，不是套餐扣款；[官方套餐说明](https://learn.chatgpt.com/docs/pricing#speed-multipliers)中 6.2 超快消耗的套餐内额度一直是标准档的 6 倍。

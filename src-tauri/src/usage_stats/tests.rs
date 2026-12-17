@@ -1095,16 +1095,15 @@ fn request_cost_uses_the_tier_and_this_requests_context_length() {
 #[test]
 fn new_model_prices_match_openai_standard_and_fast_rates() {
     // USD per million: input, cached input, 30-minute cache write, output.
+    let astra = [
+        [8.0, 0.4, 10.0, 40.0],
+        [16.0, 0.8, 20.0, 60.0],
+        [16.0, 0.8, 20.0, 80.0],
+        [32.0, 1.6, 40.0, 120.0],
+    ];
     let cases = [
-        (
-            "gpt-6.2-astra",
-            [
-                [8.0, 0.4, 10.0, 40.0],
-                [16.0, 0.8, 20.0, 60.0],
-                [16.0, 0.8, 20.0, 80.0],
-                [32.0, 1.6, 40.0, 120.0],
-            ],
-        ),
+        ("gpt-6.3-astra", astra),
+        ("gpt-6.2-astra", astra),
         (
             "gpt-6.2-sol",
             [
@@ -1153,7 +1152,7 @@ fn new_model_prices_match_openai_standard_and_fast_rates() {
     // ChatGPT sign-in: a long request is still priced at short-context rates, and a cache
     // write is an ordinary non-cached input token.
     let subscription = estimate_request_cost(
-        "gpt-6.2-astra",
+        "GPT-6.3 Astra",
         &usage(320_000, 100_000, 20_000, 10_000),
         ServiceTier::Standard,
         OWNER_TYPE_SUBSCRIPTION,
@@ -1276,6 +1275,12 @@ fn missing_prices_leave_the_request_unpriced_with_the_reason() {
             "gpt-5.6-sol",
             usage(10, 0, 0, 0),
             ServiceTier::from_setting("flex"),
+            UNPRICED_MISSING_TIER_PRICE,
+        ),
+        (
+            "gpt-6.3-astra",
+            usage(10, 0, 0, 0),
+            ServiceTier::Ultrafast,
             UNPRICED_MISSING_TIER_PRICE,
         ),
         (
@@ -1815,7 +1820,7 @@ fn records_stored_without_a_price_are_priced_from_their_rollout_once() {
     ));
     lines.push(thread_settings_line(
         "2026-06-15T01:00:03Z",
-        "gpt-6.1-sol",
+        "gpt-6.3-astra",
         "openai",
         json!("priority"),
     ));
@@ -1934,7 +1939,7 @@ fn records_stored_without_a_price_are_priced_from_their_rollout_once() {
         insert_record(&transaction, &gone, true).unwrap();
         transaction
             .execute(
-                "INSERT INTO meta VALUES ('unpriced_records_checked_for', '2026-11-18')",
+                "INSERT INTO meta VALUES ('unpriced_records_checked_for', '2026-11-23')",
                 [],
             )
             .unwrap();
@@ -1949,29 +1954,11 @@ fn records_stored_without_a_price_are_priced_from_their_rollout_once() {
 
     let response = stats(&db_path, &codex_home, "2026-06-15T03:00:00Z");
     let all = window(&response, "subscriptions", "sub-a", "all");
-    let fast_usage = |input: u64, output: u64| TokenUsage {
-        input_tokens: input,
-        cached_input_tokens: 0,
-        cache_write_input_tokens: 0,
-        output_tokens: output,
-        reasoning_output_tokens: output / 2,
-        total_tokens: input + output,
-    };
-    let fast_cost = |usage: &TokenUsage| {
-        estimate_request_cost(
-            "gpt-6.1-sol",
-            usage,
-            ServiceTier::Fast,
-            OWNER_TYPE_SUBSCRIPTION,
-            0,
-        )
-        .cost_usd
-        .unwrap()
-    };
+    // Astra 6.3 Fast, subscription: 301,000 input at 16/M and 110 output at 80/M.
+    let fast_cost = (301_000.0 * 16.0 + 110.0 * 80.0) / 1e6;
     // USD: 255 fresh input at 6/M, 247,168 cached input at 0.30/M, 327 output at 30/M.
     let ultrafast_cost = 0.0854904;
-    let expected =
-        fast_cost(&fast_usage(300_000, 100)) + fast_cost(&fast_usage(1_000, 10)) + ultrafast_cost;
+    let expected = fast_cost + ultrafast_cost;
     assert_eq!(all["priced"], true, "{all}");
     assert_close(all["estimated_cost_usd"].as_f64().unwrap(), expected);
     assert_eq!(
