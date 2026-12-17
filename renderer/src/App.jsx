@@ -118,7 +118,8 @@ function MainApp() {
       if (res && res.ok === true) {
         usageStatsErrorLog.succeeded();
         const serialized = JSON.stringify(res);
-        if (serialized !== lastUsageStatsJsonRef.current) {
+        // New bills for an unattributed thread can leave the aggregate totals unchanged.
+        if (viewMode === 'bills' || serialized !== lastUsageStatsJsonRef.current) {
           lastUsageStatsJsonRef.current = serialized;
           setUsageStats(res);
         }

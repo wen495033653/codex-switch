@@ -224,8 +224,8 @@ async function billsPageFixture(initialFilter = DEFAULT_BILLS_FILTER) {
     'react/jsx-runtime': { jsx, jsxs: jsx },
     '../i18n': { useI18n: () => ({ language: 'zh-CN', t }) },
     '../utils/auth': { getAccountId() {}, getAccountName() {}, maskAccountDisplayName() {} },
-    '../utils/errors': { getErrorMessage: err => { throw err; } },
-    '../utils/pollingErrorLog': { createPollingErrorLog: () => ({ succeeded() {}, failed: assert.fail }) },
+    '../utils/errors': { getErrorMessage: err => err.message },
+    '../utils/pollingErrorLog': { createPollingErrorLog: () => ({ succeeded() {}, failed() {} }) },
     '../utils/usageBills': billUtils
   };
   const source = new URL('../renderer/src/components/UsageBillsPage.jsx', import.meta.url);
@@ -246,7 +246,8 @@ async function billsPageFixture(initialFilter = DEFAULT_BILLS_FILTER) {
     const tree = module.namespace.default({ filter, onFilterChange: next => { filter = next; }, refreshKey });
     effects.splice(0).forEach(effect => effect());
     const props = path => tree.props.children.find(node => node?.type === `./bills/${path}`).props;
-    return { table: props('BillsTable'), toolbar: props('BillsToolbar') };
+    const error = tree.props.children.find(node => node?.props?.role === 'alert')?.props.children;
+    return { table: props('BillsTable'), toolbar: props('BillsToolbar'), summary: props('BillsSummary').summary, error };
   };
   const reply = async (request, total, records) => {
     request.resolve({ ok: true, summary: { request_count: total }, records });
@@ -254,6 +255,30 @@ async function billsPageFixture(initialFilter = DEFAULT_BILLS_FILTER) {
   };
   return { requests, render, reply };
 }
+
+test('bills keep errors and results scoped to the latest query, including refresh failures', async () => {
+  const { requests, render, reply } = await billsPageFixture();
+  const row = { response_id: 'old-row' };
+  render();
+  await reply(requests[0], 1, [row]);
+  render().toolbar.onRangeChange('days_7');
+  render().toolbar.onRangeChange('today');
+  assert.equal(render().table.total, null, 'returning to today must not restore a stale result');
+  await reply(requests[2], 2, [row]);
+  assert.equal(render(1).table.total, 2, 'a background refresh keeps the current result while pending');
+  requests[3].resolve({ ok: false, message: 'database unavailable' });
+  await new Promise(setImmediate);
+  await reply(requests[1], 7, [row]);
+  const failed = render(1);
+  assert.equal(failed.error, 'database unavailable');
+  assert.equal(failed.summary, undefined);
+  assert.equal(failed.table.total, null);
+  assert.equal(failed.table.records.length, 0);
+  failed.toolbar.onRangeChange('all');
+  assert.equal(render(1).error, undefined);
+  await reply(requests[4], 0, []);
+  assert.equal(render(1).table.total, 0);
+});
 
 test('a refresh that loses the current page loads the last remaining page before showing results', async () => {
   const { requests, render, reply } = await billsPageFixture();

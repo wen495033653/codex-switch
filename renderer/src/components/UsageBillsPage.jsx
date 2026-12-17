@@ -45,10 +45,8 @@ export default function UsageBillsPage({
   const { language, t } = useI18n();
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(BILL_PAGE_SIZE_OPTIONS[0]);
-  // The response with the query it answers: a failed or pending query shows no other query's data.
+  // A response carries either the result or the error for exactly one query.
   const [answer, setAnswer] = useState(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
   const [selectedRecord, setSelectedRecord] = useState(null);
   const latestRequestRef = useRef(0);
   const [errorLog] = useState(() => createPollingErrorLog('usage_bills_list'));
@@ -71,13 +69,16 @@ export default function UsageBillsPage({
 
   const { range, ownerKey: selectedOwnerKey, modelKey, threadId } = filter;
   const queryKey = JSON.stringify([range, selectedOwnerKey, modelKey, threadId, page, pageSize]);
-  const result = answer && answer.queryKey === queryKey ? answer.result : null;
+  const current = answer?.queryKey === queryKey ? answer : null;
+  const result = current?.result;
+  const error = current?.error;
 
   // refreshKey changes after every usage statistics refresh, which is when new records arrive.
   useEffect(() => {
     const requestId = latestRequestRef.current + 1;
     latestRequestRef.current = requestId;
-    setLoading(true);
+    // Keep visible rows only during a background refresh of the same query.
+    setAnswer(previous => previous?.queryKey === queryKey && previous.result ? previous : null);
     window.api.listUsageBills({
       range,
       ...ownerQuery(selectedOwnerKey),
@@ -100,15 +101,12 @@ export default function UsageBillsPage({
         } else {
           setAnswer({ queryKey, result: res });
         }
-        setError('');
       })
       .catch(err => {
         if (latestRequestRef.current !== requestId) return;
         errorLog.failed(err);
-        setError(getErrorMessage(err, '读取 token 账单失败'));
-      })
-      .finally(() => {
-        if (latestRequestRef.current === requestId) setLoading(false);
+        setAnswer({ queryKey, error: getErrorMessage(err, '读取 token 账单失败') });
+        setSelectedRecord(null);
       });
   }, [errorLog, modelKey, selectedOwnerKey, range, threadId, page, pageSize, queryKey, refreshKey]);
 
@@ -175,7 +173,7 @@ export default function UsageBillsPage({
       )}
       <BillsSummary summary={result?.summary} note={historyNote} />
       <BillsTable
-        emptyText={result ? t('这个范围内没有请求记录') : loading ? t('加载中...') : ''}
+        emptyText={result ? t('这个范围内没有请求记录') : error ? '' : t('加载中...')}
         namesByKey={namesByKey}
         page={page}
         pageSize={pageSize}
