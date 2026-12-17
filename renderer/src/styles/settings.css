@@ -8,6 +8,10 @@
   padding-bottom: 18px;
 }
 
+.main-content[data-view="settings"] > .settings-page {
+  scrollbar-gutter: stable both-edges;
+}
+
 .settings-page-panel {
   width: min(860px, 100%);
   display: grid;
