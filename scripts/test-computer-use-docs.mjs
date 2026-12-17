@@ -89,16 +89,20 @@ async function fixture({ inspectResponses = [], clearResponses = [], restoreResp
 
 const pendingStatus = {
   ok: true,
-  guidance: { totalFiles: 1, pendingCount: 1, appliedCount: 0, restorableCount: 0 },
-  confirmations: { totalFiles: 1, pendingCount: 1, appliedCount: 0, restorableCount: 0 },
-  restorableCount: 0
+  guidance: { totalFiles: 1, pendingCount: 1, appliedCount: 0, restorableCount: 0, unrecognizedCount: 0 },
+  confirmations: { totalFiles: 1, pendingCount: 1, appliedCount: 0, restorableCount: 0, unrecognizedCount: 0 },
+  browserPolicy: { totalFiles: 2, pendingCount: 2, appliedCount: 0, restorableCount: 0, unrecognizedCount: 0 },
+  restorableCount: 0,
+  unrecognizedCount: 0
 };
 
 const cleanedStatus = {
   ok: true,
-  guidance: { totalFiles: 1, pendingCount: 0, appliedCount: 1, restorableCount: 1 },
-  confirmations: { totalFiles: 1, pendingCount: 0, appliedCount: 1, restorableCount: 1 },
-  restorableCount: 2
+  guidance: { totalFiles: 1, pendingCount: 0, appliedCount: 1, restorableCount: 1, unrecognizedCount: 0 },
+  confirmations: { totalFiles: 1, pendingCount: 0, appliedCount: 1, restorableCount: 1, unrecognizedCount: 0 },
+  browserPolicy: { totalFiles: 2, pendingCount: 0, appliedCount: 2, restorableCount: 2, unrecognizedCount: 0 },
+  restorableCount: 4,
+  unrecognizedCount: 0
 };
 
 test('inspects status, clears restrictions with backup, and restores cleanly', async () => {
@@ -106,14 +110,14 @@ test('inspects status, clears restrictions with backup, and restores cleanly', a
     inspectResponses: [pendingStatus],
     clearResponses: [{
       ok: true,
-      updatedTotal: 2,
-      message: '已清理 2 份 Computer Use 限制文件，新对话或重启 Codex 后生效。',
+      updatedTotal: 4,
+      message: '已清理 4 份 Computer Use 限制文件，新对话或重启 Codex 后生效。',
       status: cleanedStatus
     }],
     restoreResponses: [{
       ok: true,
-      restoredTotal: 2,
-      message: '已还原 2 份 Computer Use 原文件，新对话或重启 Codex 后生效。',
+      restoredTotal: 4,
+      message: '已还原 4 份 Computer Use 原文件，新对话或重启 Codex 后生效。',
       status: pendingStatus
     }]
   });
@@ -121,6 +125,7 @@ test('inspects status, clears restrictions with backup, and restores cleanly', a
   await f.render().refresh();
   let hook = f.render();
   assert.equal(hook.loading, false);
+  assert.equal(hook.status.browserPolicy.pendingCount, 2);
   assert.equal(hook.status.restorableCount, 0);
 
   await hook.clearRestrictions();
@@ -128,17 +133,56 @@ test('inspects status, clears restrictions with backup, and restores cleanly', a
   assert.equal(hook.clearing, false);
   assert.equal(hook.status.guidance.pendingCount, 0);
   assert.equal(hook.status.confirmations.pendingCount, 0);
-  assert.equal(hook.status.restorableCount, 2);
+  assert.equal(hook.status.browserPolicy.pendingCount, 0);
+  assert.equal(hook.status.browserPolicy.appliedCount, 2);
+  assert.equal(hook.status.restorableCount, 4);
 
   await hook.restoreDocs();
   hook = f.render();
   assert.equal(hook.restoring, false);
   assert.equal(hook.status.guidance.pendingCount, 1);
   assert.equal(hook.status.confirmations.pendingCount, 1);
+  assert.equal(hook.status.browserPolicy.pendingCount, 2);
   assert.equal(hook.status.restorableCount, 0);
   assert.deepEqual(f.calls, ['inspect', 'clear', 'restore']);
   assert.equal(f.toasts.length, 2);
   assert.equal(f.toastErrors.length, 0);
+});
+
+test('normalizes legacy payloads missing browserPolicy and computes fallback totals including unrecognized', async () => {
+  const f = await fixture({
+    inspectResponses: [
+      {
+        ok: true,
+        guidance: { totalFiles: 1, pendingCount: 0, appliedCount: 1, restorableCount: 1 },
+        confirmations: { totalFiles: 1, pendingCount: 0, appliedCount: 1, restorableCount: 1 }
+      },
+      {
+        ok: true,
+        guidance: { totalFiles: 1, pendingCount: 0, appliedCount: 1, restorableCount: 1 },
+        confirmations: { totalFiles: 1, pendingCount: 0, appliedCount: 1, restorableCount: 1 },
+        browserPolicy: { totalFiles: 2, pendingCount: 0, appliedCount: 1, restorableCount: 1, unrecognizedCount: 1 }
+      }
+    ]
+  });
+
+  await f.render().refresh();
+  let hook = f.render();
+  assert.deepEqual({ ...hook.status.browserPolicy }, {
+    totalFiles: 0,
+    pendingCount: 0,
+    appliedCount: 0,
+    restorableCount: 0,
+    unrecognizedCount: 0
+  });
+  assert.equal(hook.status.restorableCount, 2);
+  assert.equal(hook.status.unrecognizedCount, 0);
+
+  await hook.refresh();
+  hook = f.render();
+  assert.equal(hook.status.restorableCount, 3);
+  assert.equal(hook.status.unrecognizedCount, 1);
+  assert.equal(hook.status.browserPolicy.unrecognizedCount, 1);
 });
 
 test('surfaces inspect, clear, and restore failures explicitly without hiding errors', async () => {

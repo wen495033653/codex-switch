@@ -56,6 +56,8 @@ const BACKEND_MESSAGES = [
   ['Computer Use 限制已清理', 'Computer Use restrictions are already cleared'],
   ['没有可还原的 Computer Use 备份', 'No Computer Use backup available to restore'],
   ['已清理 2 份 Computer Use 限制文件，新对话或重启 Codex 后生效。', 'Cleared 2 Computer Use restriction files. Start a new conversation or restart Codex to apply.'],
+  ['已清理 2 份限制文件，另有 1 份浏览器脚本版本待适配；新对话或重启 Codex 后生效。', 'Cleared 2 restriction files; 1 browser script file(s) need an update for this Codex version. Start a new conversation or restart Codex to apply.'],
+  ['检测到 1 份浏览器脚本版本待适配，其余限制已清理。', '1 browser script file(s) need an update for this Codex version; remaining restrictions are cleared.'],
   ['已还原 2 份 Computer Use 原文件，新对话或重启 Codex 后生效。', 'Restored 2 original Computer Use files. Start a new conversation or restart Codex to apply.']
 ];
 

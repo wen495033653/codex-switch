@@ -4,7 +4,8 @@ const EMPTY_SUMMARY = {
   totalFiles: 0,
   pendingCount: 0,
   appliedCount: 0,
-  restorableCount: 0
+  restorableCount: 0,
+  unrecognizedCount: 0
 };
 
 function normalizeItemSummary(raw) {
@@ -13,7 +14,8 @@ function normalizeItemSummary(raw) {
     totalFiles: Number(raw.totalFiles) || 0,
     pendingCount: Number(raw.pendingCount) || 0,
     appliedCount: Number(raw.appliedCount) || 0,
-    restorableCount: Number(raw.restorableCount) || 0
+    restorableCount: Number(raw.restorableCount) || 0,
+    unrecognizedCount: Number(raw.unrecognizedCount) || 0
   };
 }
 
@@ -21,13 +23,19 @@ function normalizeStatusPayload(payload) {
   const source = payload && typeof payload === 'object' ? payload : {};
   const guidance = normalizeItemSummary(source.guidance);
   const confirmations = normalizeItemSummary(source.confirmations);
+  const browserPolicy = normalizeItemSummary(source.browserPolicy);
   const restorableCount = typeof source.restorableCount === 'number'
     ? source.restorableCount
-    : guidance.restorableCount + confirmations.restorableCount;
+    : guidance.restorableCount + confirmations.restorableCount + browserPolicy.restorableCount;
+  const unrecognizedCount = typeof source.unrecognizedCount === 'number'
+    ? source.unrecognizedCount
+    : guidance.unrecognizedCount + confirmations.unrecognizedCount + browserPolicy.unrecognizedCount;
   return {
     guidance,
     confirmations,
-    restorableCount
+    browserPolicy,
+    restorableCount,
+    unrecognizedCount
   };
 }
 

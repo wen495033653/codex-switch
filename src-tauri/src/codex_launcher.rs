@@ -31,7 +31,10 @@ pub(crate) use remote_control::{
 pub(crate) use shell::hide_command_window;
 
 pub(crate) fn start_codex_app_watcher() {
-    codex_app_watcher::start_codex_app_open_watcher(codex_app_open::handle_codex_app_open);
+    codex_app_watcher::start_codex_app_open_watcher(
+        codex_app_open::handle_codex_app_open,
+        crate::codex_computer_use::reconcile_unified_cua_browser_service_redirects,
+    );
 }
 
 #[tauri::command]

@@ -292,9 +292,10 @@ pub(crate) fn clear_suppressed_codex_app_open_handler(source: &str) {
     }
 }
 
-pub(crate) fn start_codex_app_open_watcher<F>(on_open: F)
+pub(crate) fn start_codex_app_open_watcher<F, T>(on_open: F, on_tick: T)
 where
     F: Fn(&[CodexProcess]) -> Result<CodexAppOpenOutcome, String> + Send + 'static,
+    T: Fn() + Send + 'static,
 {
     if !cfg!(any(windows, target_os = "macos")) {
         log_event(
@@ -309,7 +310,7 @@ where
         // Shared with manual close failures; only restarting Codex Switch resets this latch.
         loop {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                watch_codex_app(&on_open, &AUTOMATIC_OPEN_DISABLED)
+                watch_codex_app(&on_open, &on_tick, &AUTOMATIC_OPEN_DISABLED)
             }));
             disable_automatic_codex_app_open();
             let panic = result
@@ -330,9 +331,10 @@ where
     });
 }
 
-fn watch_codex_app<F>(on_open: &F, automatic_open_disabled: &AtomicBool)
+fn watch_codex_app<F, T>(on_open: &F, on_tick: &T, automatic_open_disabled: &AtomicBool)
 where
     F: Fn(&[CodexProcess]) -> Result<CodexAppOpenOutcome, String>,
+    T: Fn(),
 {
     let mut candidate_signature: Option<CodexAppOpenSignature> = None;
     let mut open_signature: Option<CodexAppOpenSignature> = None;
@@ -364,6 +366,7 @@ where
             }
         };
         update_current_codex_app_processes(processes.clone(), None);
+        on_tick();
         let processes = match codex_app_instances_dir() {
             Ok(instances_dir) => default_codex_processes(&processes, &instances_dir),
             Err(err) => {

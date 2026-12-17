@@ -77,6 +77,7 @@ const TIMELINE_EVENTS: &[&str] = &[
     "usage_stats_timings_filled",
     "codex_computer_use_docs_cleared",
     "codex_computer_use_docs_restored",
+    "codex_computer_use_unified_mcp_reapplied",
 ];
 
 /// Shown in the dev log of debug builds only: these run on the watcher's 60 s reconcile and
@@ -226,6 +227,14 @@ const EVENT_MESSAGES: &[(&str, &str)] = &[
     (
         "codex_computer_use_docs_restore_error",
         "还原 Computer Use 原文件失败",
+    ),
+    (
+        "codex_computer_use_unified_mcp_reapplied",
+        "已自动恢复 Unified CUA 浏览器服务重定向",
+    ),
+    (
+        "codex_computer_use_unified_mcp_reapply_error",
+        "自动恢复 Unified CUA 浏览器服务重定向失败",
     ),
 ];
 
