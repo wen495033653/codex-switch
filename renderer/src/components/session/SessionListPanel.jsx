@@ -2,7 +2,7 @@ import { useEffect, useRef } from 'react';
 import { useI18n } from '../../i18n';
 import {
   PAGE_SIZE_OPTIONS,
-  formatCompactTime,
+  createCompactTimeFormatter,
   formatSize,
   formatTime,
   statusLabel,
@@ -37,6 +37,7 @@ export default function SessionListPanel({
   visibleItems,
 }) {
   const { language, t } = useI18n();
+  const formatCompactTime = createCompactTimeFormatter(language, t);
   const activeRow = useRef(null);
   useEffect(() => {
     activeRow.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
@@ -89,7 +90,7 @@ export default function SessionListPanel({
                   className="session-muted"
                   title={formatTime(item.updated_at, language, t)}
                 >
-                  {formatCompactTime(item.updated_at, language, t)}
+                  {formatCompactTime(item.updated_at)}
                 </span>
                 <span className="session-muted">{formatSize(item.size_bytes)}</span>
               </div>
