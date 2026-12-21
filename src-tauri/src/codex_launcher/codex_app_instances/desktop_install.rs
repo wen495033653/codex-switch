@@ -63,8 +63,7 @@ pub(crate) fn codex_desktop_cli_source_path() -> Result<PathBuf, String> {
         let status = codex_desktop_support_status();
         let message = string_field(&status, "message");
         if message.is_empty() {
-            "当前 Codex Desktop 安装缺少 resources/codex 可执行文件，请更新 Codex Desktop"
-                .to_string()
+            "当前 Codex Desktop 安装缺少内置 codex 可执行文件，请更新 Codex Desktop".to_string()
         } else {
             message
         }
@@ -74,32 +73,42 @@ pub(crate) fn codex_desktop_cli_source_path() -> Result<PathBuf, String> {
 fn first_existing_cli_path(hosts: &[String]) -> Option<PathBuf> {
     hosts
         .iter()
-        .map(|host| codex_desktop_cli_path_for_host(Path::new(host)))
+        .flat_map(|host| codex_desktop_cli_paths_for_host(Path::new(host)))
         .find(|path| path.is_file())
 }
 
 #[cfg(windows)]
-fn codex_desktop_cli_path_for_host(desktop_executable: &Path) -> PathBuf {
-    desktop_executable
+fn codex_desktop_cli_paths_for_host(desktop_executable: &Path) -> Vec<PathBuf> {
+    vec![desktop_executable
         .parent()
         .unwrap_or_else(|| Path::new(""))
         .join("resources")
-        .join("codex.exe")
+        .join("codex.exe")]
 }
 
 #[cfg(target_os = "macos")]
-fn codex_desktop_cli_path_for_host(desktop_executable: &Path) -> PathBuf {
-    desktop_executable
+fn codex_desktop_cli_paths_for_host(desktop_executable: &Path) -> Vec<PathBuf> {
+    let resources_dir = desktop_executable
         .parent()
         .and_then(Path::parent)
         .unwrap_or_else(|| Path::new(""))
-        .join("Resources")
-        .join("codex")
+        .join("Resources");
+    // New macOS bundles ship a shell wrapper at codex-cli/bin/codex pointing at CodexCLI.app;
+    // select the real binary so single-file CLI caching keeps working.
+    vec![
+        resources_dir
+            .join("codex-cli")
+            .join("CodexCLI.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("codex"),
+        resources_dir.join("codex"),
+    ]
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn codex_desktop_cli_path_for_host(_desktop_executable: &Path) -> PathBuf {
-    PathBuf::new()
+fn codex_desktop_cli_paths_for_host(_desktop_executable: &Path) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 fn extend_unique_paths(paths: &mut Vec<String>, candidates: Vec<String>) {
@@ -448,10 +457,10 @@ mod tests {
         );
 
         assert_eq!(
-            codex_desktop_cli_path_for_host(host),
-            PathBuf::from(
+            codex_desktop_cli_paths_for_host(host),
+            vec![PathBuf::from(
                 r"C:\Program Files\WindowsApps\OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0\app\resources\codex.exe"
-            )
+            )]
         );
     }
 
@@ -470,13 +479,47 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn desktop_cli_path_is_resolved_from_macos_resources_directory() {
+    fn desktop_cli_paths_prefer_macos_codex_cli_app_then_legacy_binary() {
         let host = Path::new("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT");
 
         assert_eq!(
-            codex_desktop_cli_path_for_host(host),
-            PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex")
+            codex_desktop_cli_paths_for_host(host),
+            vec![
+                PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
+                PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex"),
+            ]
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn first_existing_cli_path_prefers_new_macos_bundle_and_falls_back_to_legacy() {
+        let root =
+            std::env::temp_dir().join(format!("codex-switch-macos-cli-{}", std::process::id()));
+        let host = root
+            .join("ChatGPT.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("ChatGPT");
+        let resources = root.join("ChatGPT.app").join("Contents").join("Resources");
+        let legacy_cli = resources.join("codex");
+        let bundled_cli = resources
+            .join("codex-cli")
+            .join("CodexCLI.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("codex");
+        let hosts = vec![host.to_string_lossy().to_string()];
+
+        fs::create_dir_all(&resources).unwrap();
+        fs::write(&legacy_cli, []).unwrap();
+        assert_eq!(first_existing_cli_path(&hosts), Some(legacy_cli));
+
+        fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
+        fs::write(&bundled_cli, []).unwrap();
+        assert_eq!(first_existing_cli_path(&hosts), Some(bundled_cli));
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     // Read-only: an installed package list and a machine without the key both succeed.

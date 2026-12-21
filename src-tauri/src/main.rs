@@ -224,8 +224,16 @@ fn main() {
             oauth_flow::oauth_cancel,
             oauth_flow::oauth_submit_callback
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run Codex Switch");
+        .build(tauri::generate_context!())
+        .expect("failed to build Codex Switch")
+        .run(|app_handle, event| {
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Reopen { .. } = event {
+                focus_main_window(app_handle);
+            }
+            #[cfg(not(target_os = "macos"))]
+            let _ = (app_handle, event);
+        });
 }
 
 /// Tauri panics on a setup error and the release build aborts without a console, so the reason
