@@ -1,28 +1,35 @@
-use crate::{
-    codex_launcher::{codex_desktop_cli_source_path, hide_command_window},
-    paths::app_data_dir,
-};
+use crate::codex_launcher::{codex_desktop_cli_source_path, hide_command_window};
+#[cfg(windows)]
+use crate::paths::app_data_dir;
 use serde_json::{json, Value};
+#[cfg(windows)]
+use std::fs::{self, OpenOptions};
+#[cfg(windows)]
+use std::sync::OnceLock;
+#[cfg(any(windows, test))]
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashSet,
-    fs::{self, OpenOptions},
     io::{BufRead, BufReader, Write},
     path::{Component, Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{
         mpsc::{self, Receiver, RecvTimeoutError},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
+#[cfg(windows)]
 const APP_SERVER_CACHE_DIR: &str = "codex-app-server";
+#[cfg(windows)]
 const CACHED_CLI_FILE_PREFIX: &str = "codex-desktop-app-server-";
 const THREAD_LIST_PAGE_SIZE: u32 = 100;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CLIENT_NAME: &str = "codex-switch";
 
+#[cfg(windows)]
 static CLI_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +371,7 @@ fn parse_codex_cli_version(text: &str) -> Option<String> {
     (parts.len() == 3 && numeric).then(|| core.to_string())
 }
 
+#[cfg(windows)]
 fn cached_codex_desktop_cli() -> Result<PathBuf, String> {
     let source = codex_desktop_cli_source_path()?;
     let cache_dir = app_data_dir()?.join(APP_SERVER_CACHE_DIR);
@@ -375,6 +383,13 @@ fn cached_codex_desktop_cli() -> Result<PathBuf, String> {
     cache_cli_from_source(&source, &cache_dir)
 }
 
+#[cfg(not(windows))]
+fn cached_codex_desktop_cli() -> Result<PathBuf, String> {
+    // macOS 上的 CodexCLI.app 带有 Hardened Runtime 签名，单文件复制脱离 app bundle 会被系统 SIGKILL。
+    codex_desktop_cli_source_path()
+}
+
+#[cfg(windows)]
 fn cache_cli_from_source(source: &Path, cache_dir: &Path) -> Result<PathBuf, String> {
     let source_metadata = fs::metadata(source).map_err(|err| {
         format!(
@@ -479,6 +494,7 @@ fn cache_cli_from_source(source: &Path, cache_dir: &Path) -> Result<PathBuf, Str
     Ok(target)
 }
 
+#[cfg(windows)]
 fn source_fingerprint(source: &Path, metadata: &fs::Metadata) -> u64 {
     let modified = metadata
         .modified()
@@ -493,6 +509,7 @@ fn source_fingerprint(source: &Path, metadata: &fs::Metadata) -> u64 {
     ))
 }
 
+#[cfg(windows)]
 fn stable_hash(value: &str) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
     for byte in value.as_bytes() {
@@ -507,15 +524,12 @@ fn cache_file_name(fingerprint: u64) -> String {
     format!("{CACHED_CLI_FILE_PREFIX}{fingerprint:016x}.exe")
 }
 
-#[cfg(not(windows))]
-fn cache_file_name(fingerprint: u64) -> String {
-    format!("{CACHED_CLI_FILE_PREFIX}{fingerprint:016x}")
-}
-
+#[cfg(windows)]
 fn cached_file_matches(path: &Path, expected_len: u64) -> bool {
     fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == expected_len)
 }
 
+#[cfg(windows)]
 fn cleanup_stale_cached_clis(cache_dir: &Path, current: &Path) {
     let Ok(entries) = fs::read_dir(cache_dir) else {
         return;
@@ -1027,6 +1041,7 @@ mod tests {
         assert_eq!(parse_codex_cli_version("codex-cli 1.2"), None);
     }
 
+    #[cfg(windows)]
     #[test]
     fn caches_desktop_cli_with_versioned_file_name() {
         let root = test_root("cache");
