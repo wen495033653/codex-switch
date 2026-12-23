@@ -1,6 +1,6 @@
 [package]
 name = "codex-switch"
-version = "6.0.19"
+version = "6.0.20"
 description = "Desktop tool for managing and switching Codex accounts."
 authors = ["Codex Switch contributors"]
 license = "MIT"
