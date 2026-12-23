@@ -73,6 +73,7 @@ pub(super) struct ThreadMetadata {
     pub(super) model_provider: String,
     pub(super) cwd: String,
     pub(super) title: String,
+    pub(super) name: Option<String>,
     pub(super) sandbox_policy: String,
     pub(super) approval_mode: String,
     pub(super) has_user_event: i64,

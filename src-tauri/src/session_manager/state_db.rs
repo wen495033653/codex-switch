@@ -57,6 +57,7 @@ const THREAD_METADATA_COLUMNS: &[&str] = &[
     "recency_at",
     "recency_at_ms",
     "history_mode",
+    "name",
 ];
 
 const THREAD_METADATA_UPDATE_COLUMNS: &[&str] = &[
@@ -66,6 +67,7 @@ const THREAD_METADATA_UPDATE_COLUMNS: &[&str] = &[
     "model_provider",
     "cwd",
     "title",
+    "name",
     "archived",
     "archived_at",
     "cli_version",
@@ -268,6 +270,14 @@ pub(super) fn thread_metadata_from_manifest(
             "未命名会话".to_string()
         } else {
             session.title.clone()
+        },
+        name: {
+            let trimmed = session.title.trim();
+            if trimmed.is_empty() || trimmed == "未命名会话" {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
         },
         sandbox_policy: summary
             .sandbox_policy
@@ -517,6 +527,11 @@ fn thread_metadata_sql_value(item: &ThreadMetadata, column: &str) -> rusqlite::t
         "recency_at" => SqlValue::Integer(item.updated_at),
         "recency_at_ms" => SqlValue::Integer(item.updated_at.saturating_mul(1000)),
         "history_mode" => SqlValue::Text(item.history_mode.clone()),
+        "name" => item
+            .name
+            .clone()
+            .map(SqlValue::Text)
+            .unwrap_or(SqlValue::Null),
         _ => SqlValue::Null,
     }
 }

@@ -43,6 +43,7 @@ fn sample_thread_metadata(rollout_path: PathBuf) -> ThreadMetadata {
         model_provider: "openai".to_string(),
         cwd: "C:\\work".to_string(),
         title: "Imported thread".to_string(),
+        name: Some("Imported thread".to_string()),
         sandbox_policy: "workspace-write".to_string(),
         approval_mode: "on-request".to_string(),
         has_user_event: 1,
@@ -2029,6 +2030,410 @@ fn export_bundle_manifest_matches_exported_bytes_and_imports_cleanly() {
     assert_eq!(compressed_after, original_compressed);
 }
 
+#[test]
+fn export_v2_includes_recursive_paginated_history_dependencies() {
+    let base = temp_path("export-lineage");
+    let source_root = base.join("source");
+    let target_root = base.join("target");
+    let parent_id = "019f0000-0000-7000-8000-000000000031";
+    let child_id = "019f0000-0000-7000-8000-000000000032";
+    let ancestor_id = "019f0000-0000-7000-8000-000000000033";
+    let ancestor_path = PathBuf::from(format!("archived_sessions/rollout-{ancestor_id}.jsonl"));
+    let parent_path = PathBuf::from(format!("sessions/2026/07/13/rollout-{parent_id}.jsonl"));
+    let child_path = PathBuf::from(format!("sessions/2026/07/13/rollout-{child_id}.jsonl"));
+    let ancestor_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-07-13T00:00:00Z","ordinal":0,"type":"session_meta","payload":{"id":ancestor_id,"session_id":ancestor_id,"cwd":source_root,"history_mode":"paginated"}}),
+        json!({"timestamp":"2026-07-13T00:00:00Z","ordinal":1,"type":"event_msg","payload":{"type":"user_message","message":"reverted history"}})
+    )
+    .into_bytes();
+    let parent_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-07-13T00:00:00Z","ordinal":2,"type":"session_meta","payload":{"id":parent_id,"session_id":parent_id,"cwd":source_root,"history_mode":"paginated","history_base":{"thread_id":ancestor_id,"end_ordinal_exclusive":2,"end_byte_offset":ancestor_data.len()},"forked_from_id":"019f0000-0000-7000-8000-000000000034","forked_from_ordinal_exclusive":2}}),
+        json!({"timestamp":"2026-07-13T00:00:00Z","ordinal":3,"type":"event_msg","payload":{"type":"user_message","message":"parent history"}})
+    )
+    .into_bytes();
+    let child_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-07-13T00:00:00Z","ordinal":4,"type":"session_meta","payload":{"id":child_id,"session_id":child_id,"cwd":source_root,"history_mode":"paginated","history_base":{"thread_id":parent_id,"end_ordinal_exclusive":4,"end_byte_offset":parent_data.len()},"forked_from_id":"019f0000-0000-7000-8000-000000000035","forked_from_ordinal_exclusive":4}}),
+        json!({"timestamp":"2026-07-13T00:00:00Z","ordinal":5,"type":"event_msg","payload":{"type":"user_message","message":"child history"}})
+    );
+    let compressed_ancestor_path = compressed_rollout_path(&source_root.join(&ancestor_path));
+    fs::create_dir_all(compressed_ancestor_path.parent().unwrap()).unwrap();
+    fs::write(
+        &compressed_ancestor_path,
+        zstd::encode_all(ancestor_data.as_slice(), 0).unwrap(),
+    )
+    .unwrap();
+    for (relative, data) in [
+        (&parent_path, parent_data.as_slice()),
+        (&child_path, child_data.as_bytes()),
+    ] {
+        let path = source_root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+    drop(create_current_state_db(&source_root));
+    fs::create_dir_all(&target_root).unwrap();
+    drop(create_current_state_db(&target_root));
+
+    let bundle = collect_export_bundle(&source_root, vec![path_to_slash(&child_path)]).unwrap();
+    assert_eq!(bundle.sessions.len(), 1);
+    assert!(bundle.dependencies.is_empty());
+    assert_eq!(bundle.entries.len(), 1);
+
+    let flattened_lines: Vec<Value> = String::from_utf8(bundle.entries[0].1.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(flattened_lines.len(), 4);
+    assert_eq!(flattened_lines[0]["ordinal"], json!(0));
+    assert_eq!(flattened_lines[0]["payload"]["id"], json!(child_id));
+    assert!(flattened_lines[0]["payload"].get("history_base").is_none());
+    assert!(flattened_lines[0]["payload"]
+        .get("forked_from_id")
+        .is_none());
+    assert_eq!(flattened_lines[1]["ordinal"], json!(1));
+    assert_eq!(
+        flattened_lines[1]["payload"]["message"],
+        json!("reverted history")
+    );
+    assert_eq!(flattened_lines[2]["ordinal"], json!(2));
+    assert_eq!(
+        flattened_lines[2]["payload"]["message"],
+        json!("parent history")
+    );
+    assert_eq!(flattened_lines[3]["ordinal"], json!(3));
+    assert_eq!(
+        flattened_lines[3]["payload"]["message"],
+        json!("child history")
+    );
+
+    let zip_path = base.join("lineage.zip");
+    write_zip_store(&zip_path, &bundle.entries).unwrap();
+    let archive = ZipArchiveLite::open(&zip_path).unwrap();
+    let candidates = bundle
+        .sessions
+        .iter()
+        .map(|session| build_import_candidate(&target_root, &archive, session).unwrap())
+        .collect::<Vec<_>>();
+    assert!(validate_import_lineage(&target_root, &candidates).is_ok());
+    assert!(!target_root.join(&child_path).exists());
+    let outcome = apply_import_candidates(&target_root, &candidates).unwrap();
+    assert_eq!(outcome.imported, 1);
+    assert_eq!(outcome.dependencies_imported, 0);
+    let connection = Connection::open(target_root.join("state_5.sqlite")).unwrap();
+    let thread_count: i64 = connection
+        .query_row("SELECT COUNT(*) FROM threads", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(thread_count, 1);
+    assert!(target_root.join(&child_path).exists());
+    assert!(!target_root.join(&parent_path).exists());
+    assert!(!target_root.join(&ancestor_path).exists());
+    drop(connection);
+
+    let invalid = HistoryBase {
+        thread_id: parent_id.to_string(),
+        end_ordinal_exclusive: 3,
+        end_byte_offset: parent_data.len() as u64,
+    };
+    assert!(
+        validate_history_base_file(&parent_data, &parent_path, parent_id, &invalid)
+            .unwrap_err()
+            .contains("序号边界")
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn export_and_import_support_rotated_segments_and_drifted_history_offsets() {
+    let base = temp_path("export-rotated-segments-and-offset-drift");
+    let source_root = base.join("source");
+    let target_root = base.join("target");
+    let parent_id = "019f0000-0000-7000-8000-000000000041";
+    let seg1_id = "019f0000-0000-7000-8000-000000000042";
+    let seg2_id = "019f0000-0000-7000-8000-000000000043";
+    let child_id = "019f0000-0000-7000-8000-000000000044";
+    let init_path = PathBuf::from(format!(
+        "sessions/2026/12/15/rollout-2026-12-15T17-27-37-{parent_id}.jsonl"
+    ));
+    let seg1_path = PathBuf::from(format!(
+        "sessions/2026/12/17/rollout-2026-12-17T09-18-54-{parent_id}_{seg1_id}.jsonl"
+    ));
+    let seg2_path = PathBuf::from(format!(
+        "sessions/2026/12/17/rollout-2026-12-17T11-51-34-{parent_id}_{seg2_id}.jsonl"
+    ));
+    let child_path = PathBuf::from(format!(
+        "sessions/2026/12/17/rollout-2026-12-17T14-52-31-{child_id}.jsonl"
+    ));
+
+    let init_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-12-15T09:27:37Z","ordinal":0,"type":"session_meta","payload":{"id":parent_id,"session_id":parent_id,"cwd":source_root,"model_provider":"openai","history_mode":"paginated"}}),
+        json!({"timestamp":"2026-12-15T09:27:38Z","ordinal":1,"type":"event_msg","payload":{"type":"user_message","message":"initial segment"}})
+    )
+    .into_bytes();
+    // Simulate provider sync growing seg1 by +3 bytes after seg2 recorded end_byte_offset.
+    let seg1_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-12-17T01:18:54Z","ordinal":2,"type":"session_meta","payload":{"id":parent_id,"session_id":parent_id,"cwd":source_root,"model_provider":"openai","history_mode":"paginated","history_base":{"thread_id":parent_id,"end_ordinal_exclusive":2,"end_byte_offset":init_data.len() + 3}}}),
+        json!({"timestamp":"2026-12-17T01:18:55Z","ordinal":3,"type":"event_msg","payload":{"type":"user_message","message":"rotated segment 1"}})
+    )
+    .into_bytes();
+    let seg2_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-12-17T03:51:34Z","ordinal":4,"type":"session_meta","payload":{"id":parent_id,"session_id":parent_id,"cwd":source_root,"model_provider":"openai","history_mode":"paginated","history_base":{"thread_id":seg1_id,"end_ordinal_exclusive":4,"end_byte_offset":seg1_data.len() - 3}}}),
+        json!({"timestamp":"2026-12-17T03:51:35Z","ordinal":5,"type":"event_msg","payload":{"type":"user_message","message":"rotated segment 2"}})
+    )
+    .into_bytes();
+    let child_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-12-17T06:52:31Z","ordinal":6,"type":"session_meta","payload":{"id":child_id,"session_id":child_id,"cwd":source_root,"model_provider":"openai","history_mode":"paginated","history_base":{"thread_id":seg2_id,"end_ordinal_exclusive":6,"end_byte_offset":seg2_data.len() - 3},"forked_from_id":parent_id,"forked_from_ordinal_exclusive":6}}),
+        json!({"timestamp":"2026-12-17T06:52:32Z","ordinal":7,"type":"event_msg","payload":{"type":"user_message","message":"forked child"}})
+    )
+    .into_bytes();
+
+    for (relative, data) in [
+        (&init_path, init_data.as_slice()),
+        (&seg1_path, seg1_data.as_slice()),
+        (&seg2_path, seg2_data.as_slice()),
+        (&child_path, child_data.as_slice()),
+    ] {
+        let path = source_root.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+    drop(create_current_state_db(&source_root));
+    fs::create_dir_all(&target_root).unwrap();
+    drop(create_current_state_db(&target_root));
+
+    // Case 1: export child alone -> flattens all 3 ancestor files (seg2, seg1, initial) into one rollout.
+    let bundle = collect_export_bundle(&source_root, vec![path_to_slash(&child_path)]).unwrap();
+    assert_eq!(bundle.sessions.len(), 1);
+    assert!(bundle.dependencies.is_empty());
+    let flattened: Vec<Value> = String::from_utf8(bundle.entries[0].1.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(flattened.len(), 5);
+    assert_eq!(flattened[0]["payload"]["id"], json!(child_id));
+    assert!(flattened[0]["payload"].get("history_base").is_none());
+    assert_eq!(flattened[1]["payload"]["message"], json!("initial segment"));
+    assert_eq!(
+        flattened[2]["payload"]["message"],
+        json!("rotated segment 1")
+    );
+    assert_eq!(
+        flattened[3]["payload"]["message"],
+        json!("rotated segment 2")
+    );
+    assert_eq!(flattened[4]["payload"]["message"], json!("forked child"));
+
+    let zip_path = base.join("rotated.zip");
+    write_zip_store(&zip_path, &bundle.entries).unwrap();
+    let archive = ZipArchiveLite::open(&zip_path).unwrap();
+    let candidates = bundle
+        .sessions
+        .iter()
+        .map(|session| build_import_candidate(&target_root, &archive, session).unwrap())
+        .collect::<Vec<_>>();
+    validate_import_lineage(&target_root, &candidates).unwrap();
+    let outcome = apply_import_candidates(&target_root, &candidates).unwrap();
+    assert_eq!(outcome.imported, 1);
+    assert_eq!(outcome.dependencies_imported, 0);
+    assert!(target_root.join(&child_path).exists());
+    assert!(!target_root.join(&seg2_path).exists());
+    assert!(!target_root.join(&seg1_path).exists());
+    assert!(!target_root.join(&init_path).exists());
+
+    // Case 2: export both active rotated segment (seg2) and child together -> both self-contained.
+    let both = collect_export_bundle(
+        &source_root,
+        vec![path_to_slash(&seg2_path), path_to_slash(&child_path)],
+    )
+    .unwrap();
+    assert_eq!(both.sessions.len(), 2);
+    assert!(both.dependencies.is_empty());
+    let seg2_lines: Vec<Value> = String::from_utf8(both.entries[0].1.clone())
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(seg2_lines.len(), 4);
+    assert_eq!(seg2_lines[0]["payload"]["id"], json!(parent_id));
+
+    // Case 3: genuinely truncated file with drifted offset is still rejected.
+    let truncated = HistoryBase {
+        thread_id: seg2_id.to_string(),
+        end_ordinal_exclusive: 7,
+        end_byte_offset: seg2_data.len() as u64 + 3,
+    };
+    assert!(
+        validate_history_base_file(&seg2_data, &seg2_path, seg2_id, &truncated)
+            .unwrap_err()
+            .contains("序号边界")
+    );
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn import_legacy_v2_dependencies_flattens_history_and_preserves_session_name() {
+    let base = temp_path("import-legacy-v2-flatten-and-name");
+    let target_root = base.join("target");
+    let parent_id = "019f0000-0000-7000-8000-000000000051";
+    let seg_id = "019f0000-0000-7000-8000-000000000052";
+    let child_id = "019f0000-0000-7000-8000-000000000053";
+    let subagent_id = "019f0000-0000-7000-8000-000000000059";
+    let title = "测试分叉会话标题 (5)";
+    let parent_rel = format!("sessions/2026/12/15/rollout-2026-12-15T17-27-37-{parent_id}.jsonl");
+    let seg_rel =
+        format!("sessions/2026/12/17/rollout-2026-12-17T11-51-34-{parent_id}_{seg_id}.jsonl");
+    let child_rel = format!("sessions/2026/12/17/rollout-2026-12-17T14-52-31-{child_id}.jsonl");
+
+    let parent_data = format!(
+        "{}\n{}\n{}\n",
+        json!({"timestamp":"2026-12-15T09:27:37Z","ordinal":0,"type":"session_meta","payload":{"id":parent_id,"session_id":parent_id,"cwd":"/work","model_provider":"openai","history_mode":"paginated"}}),
+        json!({"timestamp":"2026-12-15T09:27:38Z","ordinal":1,"type":"event_msg","payload":{"type":"user_message","thread_id":parent_id,"message":"root turn"}}),
+        json!({"timestamp":"2026-12-15T09:27:39Z","ordinal":2,"type":"event_msg","payload":{"type":"user_message","thread_id":parent_id,"message":"rolled back tail"}})
+    )
+    .into_bytes();
+    let seg_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-12-17T03:51:34Z","ordinal":2,"type":"session_meta","payload":{"id":parent_id,"session_id":parent_id,"cwd":"/work","model_provider":"openai","history_mode":"paginated","history_base":{"thread_id":parent_id,"end_ordinal_exclusive":2,"end_byte_offset":parent_data.len().saturating_sub(3)}}}),
+        json!({"timestamp":"2026-12-17T03:51:35Z","ordinal":3,"type":"event_msg","payload":{"type":"thread_settings_applied","thread_id":subagent_id}})
+    )
+    .into_bytes();
+    let child_data = format!(
+        "{}\n{}\n",
+        json!({"timestamp":"2026-12-17T06:52:31Z","ordinal":4,"type":"session_meta","payload":{"id":child_id,"session_id":child_id,"cwd":"/work","model_provider":"openai","history_mode":"paginated","history_base":{"thread_id":seg_id,"end_ordinal_exclusive":4,"end_byte_offset":seg_data.len().saturating_sub(3)},"forked_from_id":parent_id,"forked_from_ordinal_exclusive":4}}),
+        json!({"timestamp":"2026-12-17T06:52:32Z","ordinal":5,"type":"event_msg","payload":{"type":"user_message","thread_id":child_id,"message":"child turn"}})
+    )
+    .into_bytes();
+
+    let manifest = json!({
+        "format": "codex-context-manager",
+        "version": 2,
+        "exported_at": "2026-12-23T01:31:23Z",
+        "source_os": "macos",
+        "sessions": [{
+            "id": child_id,
+            "title": title,
+            "updated_at": "2026-12-22T09:50:19.238Z",
+            "status": "active",
+            "relative_path": child_rel,
+            "size_bytes": child_data.len(),
+            "sha256": sha256_bytes(&child_data)
+        }],
+        "dependencies": [
+            {
+                "id": seg_id,
+                "title": "",
+                "updated_at": "2026-12-17T06:38:32Z",
+                "status": "active",
+                "relative_path": seg_rel,
+                "size_bytes": seg_data.len(),
+                "sha256": sha256_bytes(&seg_data)
+            },
+            {
+                "id": parent_id,
+                "title": "",
+                "updated_at": "2026-12-15T10:31:41Z",
+                "status": "active",
+                "relative_path": parent_rel,
+                "size_bytes": parent_data.len(),
+                "sha256": sha256_bytes(&parent_data)
+            }
+        ]
+    });
+    let zip_path = base.join("legacy-v2.codexctx.zip");
+    fs::create_dir_all(&base).unwrap();
+    write_zip_store(
+        &zip_path,
+        &[
+            (
+                "manifest.json".to_string(),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            ),
+            (child_rel.clone(), child_data),
+            (seg_rel.clone(), seg_data),
+            (parent_rel.clone(), parent_data),
+        ],
+    )
+    .unwrap();
+
+    let connection = create_current_state_db(&target_root);
+    connection
+        .execute("ALTER TABLE threads ADD COLUMN name TEXT", [])
+        .unwrap();
+    drop(connection);
+
+    let archive = ZipArchiveLite::open(&zip_path).unwrap();
+    let prepared = prepare_import_candidates_from_archive(&target_root, &archive).unwrap();
+    assert_eq!(prepared.merged_dependencies, 2);
+    assert_eq!(prepared.candidates.len(), 1);
+    assert_eq!(prepared.candidates[0].action, ImportAction::Import);
+
+    let outcome = apply_import_candidates(&target_root, &prepared.candidates).unwrap();
+    assert_eq!(outcome.imported, 1);
+    assert_eq!(outcome.dependencies_imported, 0);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(target_root.join(&child_rel).exists());
+    assert!(!target_root.join(&seg_rel).exists());
+    assert!(!target_root.join(&parent_rel).exists());
+
+    let imported_lines: Vec<Value> = fs::read_to_string(target_root.join(&child_rel))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(imported_lines.len(), 4);
+    assert_eq!(imported_lines[0]["payload"]["id"], json!(child_id));
+    assert!(imported_lines[0]["payload"].get("history_base").is_none());
+    assert_eq!(imported_lines[1]["payload"]["thread_id"], json!(child_id));
+    assert_eq!(imported_lines[1]["payload"]["message"], json!("root turn"));
+    assert_eq!(
+        imported_lines[2]["payload"]["thread_id"],
+        json!(subagent_id)
+    );
+    assert_eq!(imported_lines[3]["payload"]["message"], json!("child turn"));
+
+    let connection = Connection::open(target_root.join("state_5.sqlite")).unwrap();
+    let (db_name, db_title): (Option<String>, String) = connection
+        .query_row(
+            "SELECT name, title FROM threads WHERE id = ?1",
+            [child_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(db_name.as_deref(), Some(title));
+    assert_eq!(db_title, title);
+    drop(connection);
+
+    let mut warnings = Vec::new();
+    let index = read_session_index(&target_root, &mut warnings);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        session_index_title(&index, child_id).as_deref(),
+        Some(title)
+    );
+
+    // Re-importing the exact same legacy V2 archive classifies as SkipSame and does not duplicate index lines.
+    let repeat = prepare_import_candidates_from_archive(&target_root, &archive).unwrap();
+    assert_eq!(repeat.candidates.len(), 1);
+    assert_eq!(repeat.candidates[0].action, ImportAction::SkipSame);
+    let repeat_outcome = apply_import_candidates(&target_root, &repeat.candidates).unwrap();
+    assert_eq!(repeat_outcome.skipped, 1);
+    let index_lines = fs::read_to_string(target_root.join("session_index.jsonl"))
+        .unwrap()
+        .lines()
+        .count();
+    assert_eq!(index_lines, 1);
+
+    fs::remove_dir_all(base).unwrap();
+}
+
 fn import_candidate(
     root: &Path,
     relative: &str,
@@ -2057,6 +2462,7 @@ fn import_candidate(
         target_path: root.join(relative),
         data,
         action,
+        index_on_import: true,
     }
 }
 

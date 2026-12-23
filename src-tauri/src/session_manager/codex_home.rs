@@ -11,7 +11,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fs,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::{Component, Path, PathBuf},
 };
 
@@ -243,6 +243,82 @@ pub(super) fn read_session_index(root: &Path, warnings: &mut Vec<String>) -> Ses
         );
     }
     map
+}
+
+pub(super) fn append_session_index_entries(
+    root: &Path,
+    entries: &[(String, String, String)],
+) -> Result<usize, String> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let mut warnings = Vec::new();
+    let existing = read_session_index(root, &mut warnings);
+    let mut to_append = Vec::new();
+    for (id, thread_name, updated_at) in entries {
+        let trimmed_name = thread_name.trim();
+        if id.trim().is_empty() || trimmed_name.is_empty() || trimmed_name == "未命名会话" {
+            continue;
+        }
+        if session_index_title(&existing, id).as_deref() == Some(trimmed_name) {
+            continue;
+        }
+        to_append.push((id.trim(), trimmed_name, updated_at.as_str()));
+    }
+    if to_append.is_empty() {
+        return Ok(0);
+    }
+
+    let path = root.join("session_index.jsonl");
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .append(true)
+        .open(&path)
+        .map_err(|err| format!("打开 session_index.jsonl 失败 {}: {err}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|err| {
+            format!(
+                "读取 session_index.jsonl 元数据失败 {}: {err}",
+                path.display()
+            )
+        })?
+        .len();
+    let mut needs_leading_newline = false;
+    if len > 0 {
+        file.seek(SeekFrom::End(-1)).map_err(|err| {
+            format!(
+                "读取 session_index.jsonl 尾部失败 {}: {err}",
+                path.display()
+            )
+        })?;
+        let mut last = [0u8; 1];
+        file.read_exact(&mut last).map_err(|err| {
+            format!(
+                "读取 session_index.jsonl 尾部失败 {}: {err}",
+                path.display()
+            )
+        })?;
+        needs_leading_newline = last[0] != b'\n';
+    }
+    let mut buffer = Vec::new();
+    if needs_leading_newline {
+        buffer.push(b'\n');
+    }
+    for (id, thread_name, updated_at) in &to_append {
+        let line = json!({
+            "id": id,
+            "thread_name": thread_name,
+            "updated_at": updated_at
+        });
+        serde_json::to_writer(&mut buffer, &line)
+            .map_err(|err| format!("序列化 session_index.jsonl 条目失败: {err}"))?;
+        buffer.push(b'\n');
+    }
+    file.write_all(&buffer)
+        .map_err(|err| format!("写入 session_index.jsonl 失败 {}: {err}", path.display()))?;
+    Ok(to_append.len())
 }
 
 pub(super) fn collect_conversation_files(

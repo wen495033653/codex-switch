@@ -204,9 +204,27 @@ pub(super) fn conversation_from_path(
     })
 }
 
+const CURRENT_STATE_THREADS_QUERY_WITH_NAME: &str = "SELECT id,
+        rollout_path,
+        COALESCE(title, ''),
+        COALESCE(name, ''),
+        COALESCE(preview, ''),
+        COALESCE(cwd, ''),
+        COALESCE(archived, 0),
+        CASE
+          WHEN COALESCE(recency_at_ms, 0) > 0 THEN recency_at_ms
+          WHEN COALESCE(updated_at_ms, 0) > 0 THEN updated_at_ms
+          WHEN COALESCE(recency_at, 0) > 0 THEN recency_at * 1000
+          ELSE COALESCE(updated_at, 0) * 1000
+        END AS effective_updated_at_ms
+ FROM threads
+ WHERE rollout_path IS NOT NULL AND TRIM(rollout_path) <> ''
+ ORDER BY recency_at_ms DESC, id DESC";
+
 const CURRENT_STATE_THREADS_QUERY: &str = "SELECT id,
         rollout_path,
         COALESCE(title, ''),
+        '' AS name,
         COALESCE(preview, ''),
         COALESCE(cwd, ''),
         COALESCE(archived, 0),
@@ -224,6 +242,7 @@ struct StateThreadRow {
     id: String,
     rollout_path: String,
     title: String,
+    name: String,
     preview: String,
     cwd: String,
     archived: i64,
@@ -269,8 +288,15 @@ fn visit_state_thread_rows(
     connection: &Connection,
     mut visit: impl FnMut(StateThreadRow) -> bool,
 ) -> Result<(), String> {
+    let has_name_column =
+        state_threads_schema(connection)?.is_some_and(|schema| schema.contains_key("name"));
+    let query = if has_name_column {
+        CURRENT_STATE_THREADS_QUERY_WITH_NAME
+    } else {
+        CURRENT_STATE_THREADS_QUERY
+    };
     let mut statement = connection
-        .prepare(CURRENT_STATE_THREADS_QUERY)
+        .prepare(query)
         .map_err(|err| format!("读取新版 Codex threads 目录失败: {err}"))?;
     let rows = statement
         .query_map([], |row| {
@@ -278,10 +304,11 @@ fn visit_state_thread_rows(
                 id: row.get(0)?,
                 rollout_path: row.get(1)?,
                 title: row.get(2)?,
-                preview: row.get(3)?,
-                cwd: row.get(4)?,
-                archived: row.get(5)?,
-                updated_at_ms: row.get(6)?,
+                name: row.get(3)?,
+                preview: row.get(4)?,
+                cwd: row.get(5)?,
+                archived: row.get(6)?,
+                updated_at_ms: row.get(7)?,
             })
         })
         .map_err(|err| format!("查询新版 Codex threads 目录失败: {err}"))?;
@@ -303,6 +330,7 @@ fn conversation_item_from_state_row(
     let preview = non_empty(row.preview);
     ConversationItem {
         title: session_index_title(session_index, &row.id)
+            .or_else(|| non_empty(row.name))
             .or_else(|| non_empty(row.title))
             .or_else(|| preview.clone().map(|value| truncate_text(&value, 48)))
             .unwrap_or_else(|| row.id.clone()),

@@ -37,6 +37,14 @@
 
 ZIP V1 不支持 Zip64。先用明文大小和压缩文件首帧声明的解码大小下界排除确定超限的选择；其余压缩文件先以流式计数核对实际大小（包含后续帧），再按实际清单、条目头和目录大小验证布局，通过后才缓冲内容。超限提示分批导出，不创建或覆盖目标包。预检后大小有变化的会话会报告单项错误。
 
+### 关键设计决策
+
+- 会话导出与导入对 `session_meta.payload.history_base` 分页历史链采用**拍平合并为单个自包含 rollout** 的策略，不再向目标机 `sessions/` / `archived_sessions/` 散落写入历史依赖文件。原因：在 Codex 0.180 隔离实测中，把分叉祖先和轮转分段按原路径写入目标机 `sessions/` 会被 Codex 自动扫描回填为多个独立会话，且跨文件轮转分段与残留 `model_provider_id` 易导致 `thread/resume` 丢弃前序轮次；拍平合并后 `thread/list` 仅保留目标会话且 `thread/resume` 完整恢复全部轮次。
+- 拍平合并沿 `history_base.thread_id` 递归收集（支持轮转分段 `<thread_id>_<segment_id>` 与 `end_byte_offset` 偏移漂移时的 `end_ordinal_exclusive` 回退校验），保留目标会话首行 `session_meta`（移除 `history_base`、`forked_from_id`、`forked_from_ordinal_exclusive`），按每段 `end_ordinal_exclusive` 裁剪并重编连续 `ordinal`，仅把前序段中等于该段会话 ID 的 `payload.thread_id` / `payload.session_id` 改写为目标会话 ID（不改动子代理等其他引用 ID）。代价：同批导出共享同一祖先的多个分支时，各自携带公共前缀，包体积略大，由 ZIP V1 布局预检兜底。
+- 导出仍使用 V2 manifest（`dependencies` 为空）；导入同时兼容已导出的 V2 含 `dependencies` 旧包与 V1 包：先校验包内所有条目与整条 `history_base` 链（任何缺失、截断或序号不一致均在写盘前整包拒绝），随后在内存中将主会话与其依赖链拍平合并后仅落盘主会话文件，重复导入按合并后内容的 SHA-256 识别为跳过。
+- 导入时保留原会话名称：按当前 `state_5.sqlite` 表结构动态写入 `threads.name`（旧库无该列时自动跳过），同时向 `session_index.jsonl` 追加 `{"id","thread_name","updated_at"}`（已存在相同最新名称时不重复追加）；导出目录读取新版 `state_5.sqlite` 时同步读取 `threads.name` 作为 `session_index.jsonl` 缺失时的标题来源。
+- `cwd` 和 `runtime_workspace_roots` 保留在原始 JSONL 中，不自动改写为目标机器路径。Codex Switch 没有足够信息判断两个不同 OS 路径是否指向同一项目，且 Git Worktree 未提交文件不属于会话历史包；会话历史可恢复，工作区仍需用户在目标机准备。
+
 ### 导入（`transfer::apply_import_candidates`）
 
 - 分类和确认后的复核都在 I/O 锁内读会话文件，不在用户确认期间持锁。新文件用 `OpenOptions::create_new` 写入，期间出现相同逻辑路径的文件（明文或压缩）记为冲突且不覆盖；“内容相同跳过”的文件按解码后的内容重新计算 SHA-256，变化了记为冲突。
