@@ -1,14 +1,18 @@
 use super::{
     catalog::{conversation_from_path, read_current_state_conversations},
     codex_home::{
-        append_session_index_entries, conversation_path_key, ensure_session_relative_path,
-        is_compressed_rollout, logical_rollout_path, normalize_relative_path, normalize_status,
-        read_session_index, resolve_codex_root, resolve_rollout_file, status_from_relative_path,
+        append_session_index_entries, compressed_rollout_path, conversation_path_key,
+        ensure_session_relative_path, is_compressed_rollout, is_jsonl_file, logical_rollout_path,
+        normalize_relative_path, normalize_status, read_existing_session_index, read_session_index,
+        resolve_codex_root, resolve_rollout_file, session_index_entry, status_from_relative_path,
         validate_codex_root, validate_session_file_path,
     },
-    model::ManifestSession,
-    rollout::{open_rollout, parse_session_file_for_list},
-    state_db::{backup_state_database_file, thread_metadata_from_manifest, upsert_state_threads},
+    model::{ManifestSession, SessionRuntime},
+    rollout::{observe_runtime, open_rollout, parse_session_file_for_list},
+    state_db::{
+        backup_state_database_file, read_import_threads, thread_metadata_from_manifest,
+        upsert_state_threads, ExistingThread,
+    },
     util::{backup_stamp, sha256_bytes, sha256_reader},
     zip::{
         validate_zip_store_layout, write_zip_store, ZipArchiveLite, ZIP_V1_LIMIT_ERROR,
@@ -24,8 +28,9 @@ use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{self, BufRead, ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 use tauri::AppHandle;
 use tauri_plugin_dialog::{
@@ -78,6 +83,7 @@ pub(super) struct ImportCandidate {
     pub(super) target_path: PathBuf,
     pub(super) action: ImportAction,
     pub(super) index_on_import: bool,
+    pub(super) dependencies: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -111,8 +117,17 @@ pub(super) fn export_conversations_impl(
         .into_path()
         .map_err(|err| format!("导出文件路径无效: {err}"))?;
 
-    let bundle = collect_export_bundle(&root, relative_paths)?;
+    let bundle = collect_export_bundle(&root, relative_paths).inspect_err(|err| {
+        log_event(
+            "session_manager_export_error",
+            json!({"root":root, "error":err}),
+        );
+    })?;
     if bundle.sessions.is_empty() {
+        log_event(
+            "session_manager_export_error",
+            json!({"root":root, "errors":bundle.errors}),
+        );
         return Err(format!(
             "没有可导出的会话{}",
             if bundle.errors.is_empty() {
@@ -246,10 +261,18 @@ pub(super) fn collect_export_bundle(
                 }
             },
         };
+        if item.status != status || item.id.trim().is_empty() {
+            bundle.errors.push(format!(
+                "{}: 会话 ID 为空或目录归档状态与路径不一致",
+                path.display()
+            ));
+            continue;
+        }
         selected.push(ExportFile {
             path,
             session: ManifestSession {
                 id: item.id,
+                name: item.name,
                 title: item.title,
                 updated_at: item.updated_at,
                 status: item.status,
@@ -269,8 +292,7 @@ pub(super) fn collect_export_bundle(
     )?;
     validate_export_layout(&prepared, &bundle.exported_at)?;
 
-    let mut raw_cache = HashMap::new();
-    let mut selected_data = Vec::with_capacity(prepared.len());
+    let mut batch = RolloutBatch::default();
     for ExportFile { path, session } in prepared {
         let data = match read_exported_data(&path, session.size_bytes as usize) {
             Ok(data) => data,
@@ -280,33 +302,17 @@ pub(super) fn collect_export_bundle(
             }
         };
         let relative = PathBuf::from(&session.relative_path);
-        let reference_id = rollout_reference_id(&relative, &session.id);
-        raw_cache.insert(reference_id, (relative, data.clone()));
-        selected_data.push((session, data));
-    }
-    for (mut session, data) in selected_data {
-        let relative = PathBuf::from(&session.relative_path);
-        let flattened = flatten_rollout_with_resolver(&relative, data, &mut |thread_id| {
-            if let Some(cached) = raw_cache.get(thread_id) {
-                return Ok(cached.clone());
-            }
-            let loaded = read_history_rollout_from_root(root, thread_id)?;
-            raw_cache.insert(thread_id.to_string(), loaded.clone());
-            Ok(loaded)
-        })?;
-        let remaining = ZIP_V1_MAX_BYTES.saturating_sub(bundle.total_size);
-        if flattened.len() as u64 > remaining {
-            return Err(format!(
-                "{ZIP_V1_LIMIT_ERROR}；合并历史后的会话 {} 超出剩余容量",
-                session.id
-            ));
+        if let Err(err) = validate_rollout_identity(&data, &relative, &session.id, true) {
+            bundle.errors.push(format!("{}: {err}", path.display()));
+            continue;
         }
-        session.size_bytes = flattened.len() as u64;
-        session.sha256 = sha256_bytes(&flattened);
+        batch.add(session, relative, data, true)?;
+    }
+    for (session, data, _) in
+        batch.flatten(&mut RolloutFiles::new(root), HistorySource::Original)?
+    {
         bundle.total_size += session.size_bytes;
-        bundle
-            .entries
-            .push((session.relative_path.clone(), flattened));
+        bundle.entries.push((session.relative_path.clone(), data));
         bundle.sessions.push(session);
     }
     validate_export_layout_with_dependencies(
@@ -340,44 +346,158 @@ pub(super) struct HistoryBase {
     pub(super) end_byte_offset: u64,
 }
 
-fn history_bases(data: &[u8]) -> Result<Vec<HistoryBase>, String> {
-    let Some(line) = data
-        .split(|byte| *byte == b'\n')
-        .find(|line| !line.is_empty())
-    else {
-        return Err("会话文件为空".to_string());
-    };
-    let value: Value =
+fn rollout_header(data: &[u8]) -> Result<Value, String> {
+    let line = data.split(|byte| *byte == b'\n').next().unwrap_or_default();
+    let meta: Value =
         serde_json::from_slice(line).map_err(|err| format!("会话首行 JSON 无效: {err}"))?;
-    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
+    if meta.get("type").and_then(Value::as_str) != Some("session_meta") {
         return Err("会话首行不是 session_meta".to_string());
     }
-    match value.pointer("/payload/history_base") {
-        Some(Value::Null) | None => Ok(Vec::new()),
-        Some(value) => {
-            let history: HistoryBase = serde_json::from_value(value.clone())
-                .map_err(|err| format!("history_base 格式无效: {err}"))?;
-            if history.thread_id.trim().is_empty() {
-                return Err("history_base.thread_id 不能为空".to_string());
-            }
-            Ok(vec![history])
-        }
+    Ok(meta)
+}
+
+fn session_meta_id(meta: &Value) -> Result<&str, String> {
+    meta.pointer("/payload/id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.trim().is_empty())
+        .ok_or_else(|| "会话首行缺少有效 payload.id".to_owned())
+}
+
+fn history_base(meta: &Value) -> Result<Option<HistoryBase>, String> {
+    let Some(value) = meta
+        .pointer("/payload/history_base")
+        .filter(|v| !v.is_null())
+    else {
+        return Ok(None);
+    };
+    let history: HistoryBase = serde_json::from_value(value.clone())
+        .map_err(|err| format!("history_base 格式无效: {err}"))?;
+    if history.thread_id.trim().is_empty() {
+        return Err("history_base.thread_id 不能为空".to_string());
     }
+    Ok(Some(history))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HistorySource {
+    Original,
+    LocalFallback,
+}
+
+#[derive(Clone)]
+struct RawRollout {
+    relative: PathBuf,
+    data: Arc<Vec<u8>>,
+    source: HistorySource,
 }
 
 struct RolloutChainSegment {
     session_id: String,
-    data: Vec<u8>,
-    end_ordinal_exclusive: Option<u64>,
+    data: Arc<Vec<u8>>,
+    end_byte: usize,
+}
+
+#[derive(Default)]
+struct RolloutBatch {
+    raw: HashMap<String, RawRollout>,
+    sessions: Vec<(ManifestSession, String)>,
+    thread_ids: HashSet<String>,
+}
+
+type FlattenedSession = (ManifestSession, Vec<u8>, HashSet<String>);
+
+impl RolloutBatch {
+    fn add(
+        &mut self,
+        session: ManifestSession,
+        relative: PathBuf,
+        data: Vec<u8>,
+        main: bool,
+    ) -> Result<(), String> {
+        let reference = rollout_reference_id(&relative, &session.id);
+        if let Some(other) = self.raw.get(&reference) {
+            if *other.data != data {
+                return Err(format!(
+                    "会话引用 ID {reference} 内容冲突: {} 与 {}",
+                    other.relative.display(),
+                    relative.display()
+                ));
+            }
+        } else {
+            self.raw.insert(
+                reference.clone(),
+                RawRollout {
+                    relative,
+                    data: Arc::new(data),
+                    source: HistorySource::Original,
+                },
+            );
+        }
+        if main {
+            if !self.thread_ids.insert(session.id.clone()) {
+                return Err(format!("主会话 ID {} 重复，不能写入多个路径", session.id));
+            }
+            self.sessions.push((session, reference));
+        }
+        Ok(())
+    }
+
+    /// All selected files must remain available in their original form until the last fork
+    /// is resolved. Drop the cache before taking ownership of any unchanged byte buffers.
+    fn flatten(
+        mut self,
+        disk: &mut RolloutFiles<'_>,
+        disk_source: HistorySource,
+    ) -> Result<Vec<FlattenedSession>, String> {
+        let mut remaining = ZIP_V1_MAX_BYTES;
+        let mut results = Vec::with_capacity(self.sessions.len());
+        for (mut session, reference) in self.sessions {
+            let target = self.raw[&reference].clone();
+            let (data, dependencies) =
+                flatten_rollout_with_resolver(&reference, target, remaining, |id| {
+                    if let Some(raw) = self.raw.get(id) {
+                        return Ok(raw.clone());
+                    }
+                    let (relative, data) = read_history_rollout_from_root(disk, id)?;
+                    let raw = RawRollout {
+                        relative,
+                        data: Arc::new(data),
+                        source: disk_source,
+                    };
+                    self.raw.insert(id.to_owned(), raw.clone());
+                    Ok(raw)
+                })
+                .map_err(|err| format!("{}: {err}", session.relative_path))?;
+            session.size_bytes = data.len() as u64;
+            remaining = remaining.checked_sub(session.size_bytes).ok_or_else(|| {
+                format!(
+                    "{ZIP_V1_LIMIT_ERROR}；合并历史后的会话 {} 超出剩余容量",
+                    session.id
+                )
+            })?;
+            if session.sha256.is_empty() || !dependencies.is_empty() {
+                session.sha256 = sha256_bytes(&data);
+            }
+            results.push((session, data, dependencies));
+        }
+        drop(self.raw);
+        Ok(results
+            .into_iter()
+            .map(|(session, data, dependencies)| {
+                (session, Arc::unwrap_or_clone(data), dependencies)
+            })
+            .collect())
+    }
 }
 
 fn read_history_rollout_from_root(
-    root: &Path,
+    disk: &mut RolloutFiles<'_>,
     thread_id: &str,
 ) -> Result<(PathBuf, Vec<u8>), String> {
-    let (path, relative) = find_rollout_by_id(root, thread_id)?;
-    let (_, metadata) =
-        resolve_rollout_file(&path).map_err(|err| format!("历史依赖 {thread_id} 不可读: {err}"))?;
+    let root = disk.root;
+    let (path, relative) = disk.find_rollout_by_id(thread_id)?;
+    let metadata =
+        fs::metadata(&path).map_err(|err| format!("历史依赖 {thread_id} 不可读: {err}"))?;
     if metadata.len() > ZIP_V1_MAX_BYTES {
         return Err(format!("历史依赖 {thread_id} 超出大小限制"));
     }
@@ -397,80 +517,116 @@ fn read_history_rollout_from_root(
     Ok((relative, data))
 }
 
-fn rollout_meta_session_id(data: &[u8]) -> Result<String, String> {
-    let Some(line) = data
-        .split(|byte| *byte == b'\n')
-        .find(|line| !line.is_empty())
-    else {
-        return Err("会话文件为空".to_string());
-    };
-    let value: Value =
-        serde_json::from_slice(line).map_err(|err| format!("会话首行 JSON 无效: {err}"))?;
-    if value.get("type").and_then(Value::as_str) != Some("session_meta") {
-        return Err("会话首行不是 session_meta".to_string());
+fn flatten_rollout_with_resolver(
+    reference: &str,
+    target: RawRollout,
+    remaining: u64,
+    mut resolve_parent: impl FnMut(&str) -> Result<RawRollout, String>,
+) -> Result<(Arc<Vec<u8>>, HashSet<String>), String> {
+    let meta = rollout_header(&target.data)?;
+    let mut next_history = history_base(&meta)?;
+    let mut runtime = SessionRuntime::default();
+    let mode = meta
+        .pointer("/payload/history_mode")
+        .and_then(Value::as_str);
+    if next_history.is_some()
+        || mode == Some("paginated")
+        || (mode.is_none() && meta.get("ordinal").is_some())
+    {
+        validate_ordinals(
+            &target.data,
+            reference,
+            next_history.as_ref(),
+            None,
+            |event| {
+                observe_runtime(&mut runtime, event);
+            },
+        )?;
     }
-    let Some(id) = value
-        .pointer("/payload/id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-    else {
-        return Err("会话首行缺少 payload.id".to_string());
-    };
-    if id.is_empty() {
-        return Err("会话首行 payload.id 不能为空".to_string());
+    let mut dependencies = HashSet::new();
+    if next_history.is_none() {
+        return Ok((target.data, dependencies));
     }
-    Ok(id.to_string())
-}
-
-fn flatten_rollout_with_resolver<F>(
-    relative: &Path,
-    data: Vec<u8>,
-    resolve_parent: &mut F,
-) -> Result<Vec<u8>, String>
-where
-    F: FnMut(&str) -> Result<(PathBuf, Vec<u8>), String>,
-{
-    let initial_bases = history_bases(&data)?;
-    if initial_bases.is_empty() {
-        return Ok(data);
-    }
-    let target_session_id = rollout_meta_session_id(&data)?;
-    let mut visited = HashSet::new();
-    visited.insert(rollout_reference_id(relative, &target_session_id));
-
     let mut segments = vec![RolloutChainSegment {
-        session_id: target_session_id,
-        data,
-        end_ordinal_exclusive: None,
+        session_id: session_meta_id(&meta)?.to_owned(),
+        end_byte: target.data.len(),
+        data: target.data,
     }];
-    let mut next_history = initial_bases.into_iter().next();
     while let Some(history) = next_history {
-        if !visited.insert(history.thread_id.clone()) {
-            return Err(format!("历史依赖存在循环引用: {}", history.thread_id));
+        let id = &history.thread_id;
+        if id == reference || !dependencies.insert(id.clone()) {
+            return Err(format!("历史依赖存在循环引用: {id}"));
         }
-        let (parent_relative, parent_data) = resolve_parent(&history.thread_id)?;
-        validate_history_base_file(&parent_data, &parent_relative, &history.thread_id, &history)?;
-        let parent_session_id = rollout_meta_session_id(&parent_data)?;
-        next_history = history_bases(&parent_data)?.into_iter().next();
+        let parent = resolve_parent(id)?;
+        let header = rollout_header(&parent.data)?;
+        next_history = history_base(&header)?;
+        if let Some(base) = &next_history {
+            if base.thread_id == reference || dependencies.contains(&base.thread_id) {
+                return Err(format!("历史依赖存在循环引用: {}", base.thread_id));
+            }
+        }
+        let end_byte =
+            validate_history_base_file(&parent.data, &parent.relative, &history, parent.source)?;
         segments.push(RolloutChainSegment {
-            session_id: parent_session_id,
-            data: parent_data,
-            end_ordinal_exclusive: Some(history.end_ordinal_exclusive),
+            session_id: session_meta_id(&header)?.to_owned(),
+            data: parent.data,
+            end_byte,
         });
     }
     segments.reverse();
-    flatten_rollout_segments(&segments)
+    let merged = flatten_rollout_segments(&segments, meta, &runtime, remaining)?;
+    Ok((Arc::new(merged), dependencies))
 }
 
-fn flatten_rollout_segments(segments: &[RolloutChainSegment]) -> Result<Vec<u8>, String> {
+/// Each source file starts with its own empty usage cursor. Persist the values that the
+/// native lines supplied for this response only. Synthesizing thread_settings_applied would
+/// also change the settings used to resume the session.
+#[derive(Default)]
+struct UsageContext {
+    provider: String,
+    model: String,
+    service_tier: String,
+}
+
+impl UsageContext {
+    fn observe(&mut self, entry: &mut Value) {
+        let payload = &entry["payload"];
+        let set = |target: &mut String, raw: &Value| {
+            if let Some(s) = raw.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                *target = s.to_owned();
+            }
+        };
+        match entry["type"].as_str() {
+            Some("session_meta") => set(&mut self.provider, &payload["model_provider"]),
+            Some("turn_context") => set(&mut self.model, &payload["model"]),
+            Some("event_msg") if payload["type"] == "thread_settings_applied" => {
+                let settings = &payload["thread_settings"];
+                set(&mut self.model, &settings["model"]);
+                set(&mut self.provider, &settings["model_provider_id"]);
+                if let Some(tier) = settings.get("service_tier") {
+                    self.service_tier = tier.as_str().unwrap_or_default().trim().to_owned();
+                }
+            }
+            Some("token_usage_record") if entry.get("codex_switch_origin").is_none() => {
+                entry["codex_switch_origin"] = json!({
+                    "thread_id": payload["thread_id"],
+                    "provider": self.provider,
+                    "model": self.model,
+                    "service_tier": self.service_tier,
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+fn flatten_rollout_segments(
+    segments: &[RolloutChainSegment],
+    mut target_meta: Value,
+    runtime: &SessionRuntime,
+    remaining: u64,
+) -> Result<Vec<u8>, String> {
     let target = segments.last().ok_or_else(|| "会话链为空".to_string())?;
-    let first_line = target
-        .data
-        .split(|byte| *byte == b'\n')
-        .find(|line| !line.is_empty())
-        .ok_or_else(|| "会话文件为空".to_string())?;
-    let mut target_meta: Value =
-        serde_json::from_slice(first_line).map_err(|err| format!("会话首行 JSON 无效: {err}"))?;
     if let Some(payload) = target_meta
         .get_mut("payload")
         .and_then(Value::as_object_mut)
@@ -479,11 +635,13 @@ fn flatten_rollout_segments(segments: &[RolloutChainSegment]) -> Result<Vec<u8>,
         payload.remove("forked_from_id");
         payload.remove("forked_from_ordinal_exclusive");
     }
-    if let Some(object) = target_meta.as_object_mut() {
-        object.insert("ordinal".to_string(), json!(0));
-    }
-
-    let capacity: usize = segments.iter().map(|segment| segment.data.len()).sum();
+    target_meta["ordinal"] = json!(0);
+    target_meta["codex_switch_target"] = json!(runtime);
+    let capacity = segments.iter().try_fold(0usize, |size, segment| {
+        size.checked_add(segment.end_byte)
+            .filter(|total| *total as u64 <= remaining)
+            .ok_or_else(|| format!("{ZIP_V1_LIMIT_ERROR}；合并历史有效前缀超出剩余容量"))
+    })?;
     let mut merged = Vec::with_capacity(capacity);
     serde_json::to_writer(&mut merged, &target_meta)
         .map_err(|err| format!("序列化合并后的 session_meta 失败: {err}"))?;
@@ -491,33 +649,22 @@ fn flatten_rollout_segments(segments: &[RolloutChainSegment]) -> Result<Vec<u8>,
 
     let target_id = target.session_id.as_str();
     let mut next_ordinal: u64 = 1;
-    for (index, segment) in segments.iter().enumerate() {
-        let is_ancestor = index + 1 < segments.len();
-        for line in segment
-            .data
+    for segment in segments {
+        let mut usage = UsageContext::default();
+        let mut lines = segment.data[..segment.end_byte]
             .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .skip(1)
-        {
+            .filter(|line| !line.trim_ascii().is_empty());
+        if let Some(header) = lines.next() {
+            usage.observe(&mut rollout_header(header)?);
+        }
+        for line in lines {
             let mut entry: Value = serde_json::from_slice(line).map_err(|err| {
                 format!("合并历史会话 {} 时 JSON 无效: {err}", segment.session_id)
             })?;
-            if let Some(limit) = segment.end_ordinal_exclusive {
-                if entry
-                    .get("ordinal")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|ordinal| ordinal >= limit)
-                {
-                    break;
-                }
-            }
-            if let Some(object) = entry.as_object_mut() {
-                object.insert("ordinal".to_string(), json!(next_ordinal));
-            }
-            next_ordinal = next_ordinal
-                .checked_add(1)
-                .ok_or_else(|| "合并后的会话分页序号超出范围".to_string())?;
-            if is_ancestor && segment.session_id != target_id {
+            usage.observe(&mut entry);
+            entry["ordinal"] = json!(next_ordinal);
+            next_ordinal += 1;
+            if segment.session_id != target_id {
                 rewrite_ancestor_thread_ids(&mut entry, &segment.session_id, target_id);
             }
             serde_json::to_writer(&mut merged, &entry)
@@ -547,9 +694,13 @@ struct RolloutFileIds<'a> {
 }
 
 fn rollout_stem(path: &Path) -> Option<&str> {
-    let name = path.file_name()?.to_str()?;
-    name.strip_suffix(".jsonl.zst")
-        .or_else(|| name.strip_suffix(".jsonl"))
+    if is_compressed_rollout(path) {
+        Path::new(path.file_stem()?).file_stem()?.to_str()
+    } else if is_jsonl_file(path) {
+        path.file_stem()?.to_str()
+    } else {
+        None
+    }
 }
 
 fn is_uuid_str(value: &str) -> bool {
@@ -609,192 +760,185 @@ fn rollout_reference_id(path: &Path, fallback_id: &str) -> String {
 pub(super) fn validate_history_base_file(
     data: &[u8],
     relative_path: &Path,
-    thread_id: &str,
     history: &HistoryBase,
-) -> Result<(), String> {
-    let Some(line) = data
-        .split(|byte| *byte == b'\n')
-        .find(|line| !line.is_empty())
-    else {
-        return Err(format!("历史会话 {thread_id} 文件为空"));
-    };
-    let value: Value = serde_json::from_slice(line)
-        .map_err(|err| format!("历史会话 {thread_id} 首行 JSON 无效: {err}"))?;
-    let expected_meta_id = match parse_rollout_file_ids(relative_path) {
-        Some(ids) if ids.is_rotated_segment => {
-            if ids.file_id != thread_id {
-                return Err(format!(
-                    "历史会话分段 ID 不匹配，要求 {thread_id}，文件名记录为 {}",
-                    ids.file_id
-                ));
-            }
-            ids.session_id
-        }
-        _ => thread_id,
-    };
-    let actual_id = value.pointer("/payload/id").and_then(Value::as_str);
-    if value.get("type").and_then(Value::as_str) != Some("session_meta")
-        || actual_id != Some(expected_meta_id)
-    {
-        return Err(format!(
-            "历史会话 ID 不匹配，要求 {expected_meta_id}，实际为 {}",
-            actual_id.unwrap_or("未知")
-        ));
-    }
-    let offset_on_line_boundary = usize::try_from(history.end_byte_offset)
+    source: HistorySource,
+) -> Result<usize, String> {
+    let id = &history.thread_id;
+    let meta = validate_rollout_identity(data, relative_path, id, false)?;
+    let base = history_base(&meta)?;
+    let offset = usize::try_from(history.end_byte_offset)
         .ok()
-        .filter(|&offset| {
-            offset <= data.len() && (offset == 0 || data.get(offset - 1) == Some(&b'\n'))
-        });
-    if let Some(offset) = offset_on_line_boundary {
-        return validate_history_base_prefix(
-            &data[..offset],
-            thread_id,
-            history.end_ordinal_exclusive,
-        );
-    }
-    validate_history_base_by_ordinal(data, thread_id, history.end_ordinal_exclusive)
-}
-
-fn validate_history_base_prefix(
-    prefix: &[u8],
-    thread_id: &str,
-    end_ordinal_exclusive: u64,
-) -> Result<(), String> {
-    let mut expected_ordinal = None;
-    for line in prefix
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let entry: Value = serde_json::from_slice(line).map_err(|err| {
-            format!("历史会话 {thread_id} 在 history_base 范围内 JSON 无效: {err}")
-        })?;
-        let ordinal = entry
-            .get("ordinal")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| format!("历史会话 {thread_id} 缺少分页序号"))?;
-        if expected_ordinal.is_some_and(|expected| ordinal != expected) {
-            return Err(format!("历史会话 {thread_id} 的分页序号不连续"));
-        }
-        expected_ordinal = Some(
-            ordinal
-                .checked_add(1)
-                .ok_or_else(|| format!("历史会话 {thread_id} 的分页序号超出范围"))?,
-        );
-    }
-    if expected_ordinal != Some(end_ordinal_exclusive) {
+        .filter(|&offset| offset <= data.len() && (offset == 0 || data[offset - 1] == b'\n'));
+    // Only original, unflattened source bytes may recover from a provider-sync size change.
+    // An ordinal in a locally imported parent can refer to a completely different event.
+    let flattened = meta.get("codex_switch_target").is_some();
+    if source == HistorySource::LocalFallback && (flattened || offset.is_none()) {
         return Err(format!(
-            "历史会话 {thread_id} 的 history_base 序号边界不匹配"
+            "本地历史会话 {id} 无法确认原始分页边界，请提供包含原始依赖的导出包"
         ));
     }
-    Ok(())
+    if let Some(offset) = offset {
+        let (end, _) = validate_ordinals(&data[..offset], id, base.as_ref(), None, |_| {})?;
+        if end != history.end_ordinal_exclusive {
+            return Err(format!("历史会话 {id} 的 history_base 序号边界不匹配"));
+        }
+        return Ok(offset);
+    }
+    if flattened {
+        return Err(format!("已拍平的历史会话 {id} 无法按序号回退"));
+    }
+    let (_, end_byte) = validate_ordinals(
+        data,
+        id,
+        base.as_ref(),
+        Some(history.end_ordinal_exclusive),
+        |_| {},
+    )?;
+    Ok(end_byte)
 }
 
-fn validate_history_base_by_ordinal(
+/// With an ordinal limit, stop immediately after its last complete record. With an exact
+/// byte boundary, validate the entire supplied prefix, including the segment's first ordinal.
+fn validate_ordinals(
     data: &[u8],
-    thread_id: &str,
-    end_ordinal_exclusive: u64,
-) -> Result<(), String> {
-    let mut expected_ordinal = None;
-    for line in data
-        .split(|byte| *byte == b'\n')
-        .filter(|line| !line.is_empty())
-    {
-        let entry: Value = serde_json::from_slice(line).map_err(|err| {
-            format!("历史会话 {thread_id} 在 history_base 范围内 JSON 无效: {err}")
-        })?;
+    id: &str,
+    base: Option<&HistoryBase>,
+    stop: Option<u64>,
+    mut observe: impl FnMut(&Value),
+) -> Result<(u64, usize), String> {
+    let mut expected = base.map_or(0, |base| base.end_ordinal_exclusive);
+    let mut offset = 0;
+    for line in data.split_inclusive(|byte| *byte == b'\n') {
+        offset += line.len();
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let entry: Value = serde_json::from_slice(line)
+            .map_err(|err| format!("会话 {id} 在字节 {offset} 附近 JSON 无效: {err}"))?;
         let ordinal = entry
             .get("ordinal")
             .and_then(Value::as_u64)
-            .ok_or_else(|| format!("历史会话 {thread_id} 缺少分页序号"))?;
-        if ordinal >= end_ordinal_exclusive {
-            break;
+            .ok_or_else(|| format!("会话 {id} 缺少分页序号，预期 {expected}"))?;
+        if ordinal != expected {
+            return Err(format!(
+                "会话 {id} 的分页序号不连续，预期 {expected}，实际 {ordinal}"
+            ));
         }
-        if expected_ordinal.is_some_and(|expected| ordinal != expected) {
-            return Err(format!("历史会话 {thread_id} 的分页序号不连续"));
-        }
-        let next_ordinal = ordinal
+        observe(&entry);
+        expected = expected
             .checked_add(1)
-            .ok_or_else(|| format!("历史会话 {thread_id} 的分页序号超出范围"))?;
-        expected_ordinal = Some(next_ordinal);
-        if next_ordinal == end_ordinal_exclusive {
-            return Ok(());
+            .ok_or_else(|| format!("会话 {id} 的分页序号超出范围"))?;
+        if stop == Some(expected) {
+            return Ok((expected, offset));
         }
     }
-    if expected_ordinal != Some(end_ordinal_exclusive) {
-        return Err(format!(
-            "历史会话 {thread_id} 的 history_base 序号边界不匹配"
-        ));
+    if stop.is_some() || offset == 0 {
+        return Err(format!("历史会话 {id} 的 history_base 序号边界不匹配"));
     }
-    Ok(())
+    Ok((expected, offset))
 }
 
-fn find_rollout_by_id(root: &Path, thread_id: &str) -> Result<(PathBuf, PathBuf), String> {
-    let mut pending = vec![root.join("sessions"), root.join("archived_sessions")];
-    while let Some(directory) = pending.pop() {
-        let entries = match fs::read_dir(&directory) {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
-            Err(err) => {
+/// A reference names one physical segment. Enumerate the two session directories only once
+/// per locked phase, even when several selected threads have long, shared chains.
+struct RolloutFiles<'a> {
+    root: &'a Path,
+    by_reference: Option<HashMap<String, Vec<PathBuf>>>,
+}
+
+impl<'a> RolloutFiles<'a> {
+    fn new(root: &'a Path) -> Self {
+        Self {
+            root,
+            by_reference: None,
+        }
+    }
+
+    fn paths(&mut self, id: &str) -> Result<&[PathBuf], String> {
+        if self.by_reference.is_none() {
+            let mut files: HashMap<String, Vec<PathBuf>> = HashMap::new();
+            let mut pending = vec![
+                self.root.join("sessions"),
+                self.root.join("archived_sessions"),
+            ];
+            while let Some(directory) = pending.pop() {
+                let entries = match fs::read_dir(&directory) {
+                    Ok(entries) => entries,
+                    Err(err) if err.kind() == ErrorKind::NotFound => continue,
+                    Err(err) => return Err(format!("查找会话失败 {}: {err}", directory.display())),
+                };
+                for entry in entries {
+                    let entry = entry.map_err(|err| {
+                        format!("读取会话目录 {} 失败: {err}", directory.display())
+                    })?;
+                    let path = entry.path();
+                    let kind = entry
+                        .file_type()
+                        .map_err(|err| format!("读取会话路径失败 {}: {err}", path.display()))?;
+                    if kind.is_dir() {
+                        pending.push(path);
+                    } else if kind.is_file() {
+                        if let Some(stem) = rollout_stem(&path) {
+                            let reference = parse_rollout_file_ids(&path)
+                                .map(|ids| ids.file_id)
+                                .unwrap_or_else(|| stem.strip_prefix("rollout-").unwrap_or(stem));
+                            files.entry(reference.to_owned()).or_default().push(path);
+                        }
+                    }
+                }
+            }
+            self.by_reference = Some(files);
+        }
+        Ok(self
+            .by_reference
+            .as_ref()
+            .and_then(|files| files.get(id))
+            .map_or(&[], Vec::as_slice))
+    }
+
+    fn find_rollout_by_id(&mut self, id: &str) -> Result<(PathBuf, PathBuf), String> {
+        let root = self.root;
+        let paths = self.paths(id)?;
+        let path = match paths {
+            [] => return Err(format!("历史依赖缺失: history_base.thread_id={id}")),
+            [path] => path,
+            [first, second, ..] => {
                 return Err(format!(
-                    "查找历史会话 {thread_id} 失败 {}: {err}",
-                    directory.display()
+                    "历史会话 {id} 存在多个副本: {} 与 {}",
+                    first.display(),
+                    second.display()
                 ))
             }
         };
-        for entry in entries {
-            let entry = entry.map_err(|err| format!("查找历史会话 {thread_id} 失败: {err}"))?;
-            let path = entry.path();
-            let file_type = entry
-                .file_type()
-                .map_err(|err| format!("读取会话路径失败 {}: {err}", path.display()))?;
-            if file_type.is_dir() {
-                pending.push(path);
-                continue;
-            }
-            if !file_type.is_file() || rollout_stem(&path).is_none() {
-                continue;
-            }
-            let expected_meta_id = match parse_rollout_file_ids(&path) {
-                Some(ids) => {
-                    if ids.file_id != thread_id {
-                        continue;
-                    }
-                    ids.session_id
-                }
-                None => {
-                    let matched = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.contains(thread_id));
-                    if !matched {
-                        continue;
-                    }
-                    thread_id
-                }
-            };
-            let (rollout, _) = resolve_rollout_file(&path)
-                .map_err(|err| format!("读取历史会话 {thread_id} 失败: {err}"))?;
-            let mut reader = open_rollout(&rollout)
-                .map_err(|err| format!("读取历史会话 {thread_id} 失败: {err}"))?;
-            let mut first_line = Vec::new();
-            reader
-                .read_until(b'\n', &mut first_line)
-                .map_err(|err| format!("读取历史会话 {thread_id} 首行失败: {err}"))?;
-            let first: Value = serde_json::from_slice(&first_line)
-                .map_err(|err| format!("历史会话 {thread_id} 首行 JSON 无效: {err}"))?;
-            if first.get("type").and_then(Value::as_str) == Some("session_meta")
-                && first.pointer("/payload/id").and_then(Value::as_str) == Some(expected_meta_id)
-            {
-                let logical = logical_rollout_path(&rollout).into_owned();
-                let relative = logical
-                    .strip_prefix(root)
-                    .map_err(|_| format!("历史会话 {thread_id} 位于 Codex 数据目录外"))?;
-                return Ok((rollout, relative.to_path_buf()));
+        let logical = logical_rollout_path(path);
+        let relative = logical
+            .strip_prefix(root)
+            .map_err(|_| format!("历史会话 {id} 位于 Codex 数据目录外"))?;
+        Ok((path.clone(), relative.to_path_buf()))
+    }
+
+    fn import_conflict(
+        &mut self,
+        session: &ManifestSession,
+        target: &Path,
+        existing: &HashMap<String, ExistingThread>,
+    ) -> Result<Option<String>, String> {
+        if let Some(reason) = existing
+            .get(&session.id)
+            .and_then(|row| row.path_conflict(target))
+        {
+            return Ok(Some(reason));
+        }
+        let reference = rollout_reference_id(target, &session.id);
+        for path in self.paths(&reference)? {
+            if conversation_path_key(&logical_rollout_path(path)) != conversation_path_key(target) {
+                return Ok(Some(format!(
+                    "同一会话引用 {reference} 已存在于其他路径: {}",
+                    path.display()
+                )));
             }
         }
+        Ok(None)
     }
-    Err(format!("历史依赖缺失: history_base.thread_id={thread_id}"))
 }
 
 fn export_file_layout(file: &ExportFile) -> (&str, u64) {
@@ -952,85 +1096,64 @@ pub(super) fn prepare_import_candidates_from_archive(
         .map_err(|err| format!("manifest.json 格式无效: {err}"))?;
     validate_manifest(&manifest)?;
 
-    let mut errors = Vec::new();
-    let mut active_count = 0usize;
-    let mut archived_count = 0usize;
-    let mut raw_sessions = Vec::with_capacity(manifest.sessions.len());
-    let mut archive_raw = HashMap::new();
-
-    for session in &manifest.sessions {
-        if session.status == "archived" {
-            archived_count += 1;
-        } else {
-            active_count += 1;
+    let archived_count = manifest
+        .sessions
+        .iter()
+        .filter(|s| s.status == "archived")
+        .count();
+    let active_count = manifest.sessions.len() - archived_count;
+    let mut batch = RolloutBatch::default();
+    for (main, sessions) in [(true, manifest.sessions), (false, manifest.dependencies)] {
+        for session in sessions {
+            let (relative, data) =
+                read_validated_archive_entry(archive, &session, main).map_err(|err| {
+                    format!(
+                        "导入包包含不完整会话，未写入任何文件: {}: {err}",
+                        session.relative_path
+                    )
+                })?;
+            batch.add(session, relative, data, main)?;
         }
-        match read_validated_archive_entry(archive, session, true) {
-            Ok((relative, data)) => {
-                let reference_id = rollout_reference_id(&relative, &session.id);
-                archive_raw.insert(reference_id, (relative.clone(), data.clone()));
-                raw_sessions.push((session.clone(), relative, data));
-            }
-            Err(err) => {
-                errors.push(format!("{}: {err}", session.relative_path));
-            }
-        }
-    }
-    for dependency in &manifest.dependencies {
-        match read_validated_archive_entry(archive, dependency, false) {
-            Ok((relative, data)) => {
-                let reference_id = rollout_reference_id(&relative, &dependency.id);
-                archive_raw.insert(reference_id, (relative, data));
-            }
-            Err(err) => {
-                errors.push(format!("历史依赖 {}: {err}", dependency.id));
-            }
-        }
-    }
-    if !errors.is_empty() {
-        return Err(format!(
-            "导入包包含不完整会话，未写入任何文件: {}",
-            errors.join("；")
-        ));
     }
 
     let _io_guard = lock_codex_session_io("检查会话导入冲突")?;
-    let mut disk_cache: HashMap<String, (PathBuf, Vec<u8>)> = HashMap::new();
-    let mut candidates = Vec::with_capacity(raw_sessions.len());
+    let mut disk = RolloutFiles::new(root);
+    let sessions = batch.flatten(&mut disk, HistorySource::LocalFallback)?;
+    let existing = read_import_threads(root, sessions.iter().map(|(s, _, _)| s.id.as_str()))?;
+    let mut candidates = Vec::with_capacity(sessions.len());
     let mut conflicts = Vec::new();
-    for (mut session, relative, raw_data) in raw_sessions {
-        let data = flatten_rollout_with_resolver(&relative, raw_data, &mut |thread_id| {
-            if let Some(entry) = archive_raw.get(thread_id) {
-                return Ok(entry.clone());
+    let mut merged = HashSet::new();
+    for (session, data, dependencies) in sessions {
+        let target_path = root.join(normalize_relative_path(&session.relative_path)?);
+        let path_conflict = disk.import_conflict(&session, &target_path, &existing)?;
+        let action = if path_conflict.is_some() {
+            ImportAction::Conflict
+        } else {
+            match existing_import_file(root, &target_path)? {
+                Some((_, sha)) if sha == session.sha256 => ImportAction::SkipSame,
+                Some(_) => ImportAction::Conflict,
+                None => ImportAction::Import,
             }
-            if let Some(entry) = disk_cache.get(thread_id) {
-                return Ok(entry.clone());
-            }
-            let loaded = read_history_rollout_from_root(root, thread_id)?;
-            disk_cache.insert(thread_id.to_string(), loaded.clone());
-            Ok(loaded)
-        })?;
-        session.size_bytes = data.len() as u64;
-        session.sha256 = sha256_bytes(&data);
-        let target_path = root.join(&relative);
-        let action = match existing_import_file(root, &target_path)? {
-            Some((_, sha)) if sha == session.sha256 => ImportAction::SkipSame,
-            Some(_) => ImportAction::Conflict,
-            None => ImportAction::Import,
         };
-        if action == ImportAction::Conflict {
-            conflicts.push(json!({
-                "id": session.id,
-                "title": session.title,
-                "relative_path": session.relative_path
-            }));
-        }
-        candidates.push(ImportCandidate {
+        let candidate = ImportCandidate {
             manifest: session,
             data,
             target_path,
             action,
             index_on_import: true,
-        });
+            dependencies,
+        };
+        match action {
+            ImportAction::Conflict => conflicts.push(import_conflict_json(
+                &candidate,
+                path_conflict
+                    .as_deref()
+                    .unwrap_or("同路径会话内容不同，未覆盖"),
+            )),
+            ImportAction::Import => merged.extend(candidate.dependencies.iter().cloned()),
+            ImportAction::SkipSame => {}
+        }
+        candidates.push(candidate);
     }
 
     Ok(PreparedImport {
@@ -1038,7 +1161,7 @@ pub(super) fn prepare_import_candidates_from_archive(
         conflicts,
         active_count,
         archived_count,
-        merged_dependencies: manifest.dependencies.len(),
+        merged_dependencies: merged.len(),
     })
 }
 
@@ -1058,7 +1181,13 @@ pub(super) fn import_conversations_impl(app: AppHandle, root: String) -> Result<
         .map_err(|err| format!("导入文件路径无效: {err}"))?;
 
     let archive = ZipArchiveLite::open(&import_path)?;
-    let prepared = prepare_import_candidates_from_archive(&root, &archive)?;
+    let prepared = prepare_import_candidates_from_archive(&root, &archive).inspect_err(|err| {
+        log_event(
+            "session_manager_import_apply_error",
+            json!({"root": root, "stage":"prepare", "error":err}),
+        )
+    })?;
+    drop(archive);
     let candidates = prepared.candidates;
     let mut conflicts = prepared.conflicts;
     let mut errors = Vec::new();
@@ -1106,7 +1235,12 @@ pub(super) fn import_conversations_impl(app: AppHandle, root: String) -> Result<
         _ => return Err("导入已取消".to_string()),
     }
 
-    let outcome = apply_import_candidates(&root, &candidates)?;
+    let outcome = apply_import_candidates(&root, &candidates).inspect_err(|err| {
+        log_event(
+            "session_manager_import_apply_error",
+            json!({"root": root, "stage":"apply", "error":err}),
+        )
+    })?;
     conflicts.extend(outcome.conflicts);
     errors.extend(outcome.errors);
     let mut message = format!(
@@ -1115,14 +1249,21 @@ pub(super) fn import_conversations_impl(app: AppHandle, root: String) -> Result<
         outcome.skipped,
         conflicts.len()
     );
-    if prepared.merged_dependencies > 0 {
+    if outcome.merged_dependencies > 0 {
         message.push_str(&format!(
             "（已合并 {} 个历史依赖）",
-            prepared.merged_dependencies
+            outcome.merged_dependencies
         ));
     }
-    if !errors.is_empty() {
-        message.push_str(&format!("，{} 个失败", errors.len()));
+    if !outcome.warnings.is_empty() {
+        message.push_str(&format!(
+            "，{} 条提示（{}）",
+            outcome.warnings.len(),
+            outcome.warnings.join("；")
+        ));
+    }
+    if let Some(first) = errors.first() {
+        message.push_str(&format!("，{} 个失败（{first}）", errors.len()));
     }
     if let Some(err) = &outcome.sqlite_error {
         message.push_str(&format!(
@@ -1137,6 +1278,8 @@ pub(super) fn import_conversations_impl(app: AppHandle, root: String) -> Result<
             "path": import_path.to_string_lossy().to_string(),
             "imported": outcome.imported,
             "skipped": outcome.skipped,
+            "merged_dependencies": outcome.merged_dependencies,
+            "warnings": outcome.warnings,
             "dependencies_imported": outcome.dependencies_imported,
             "dependencies_skipped": outcome.dependencies_skipped,
             "conflicts": conflicts,
@@ -1156,6 +1299,8 @@ pub(super) struct ImportApplyOutcome {
     pub(super) skipped: usize,
     pub(super) dependencies_imported: usize,
     pub(super) dependencies_skipped: usize,
+    pub(super) merged_dependencies: usize,
+    pub(super) warnings: Vec<String>,
     pub(super) conflicts: Vec<Value>,
     pub(super) errors: Vec<String>,
     pub(super) sqlite_updated: usize,
@@ -1164,16 +1309,22 @@ pub(super) struct ImportApplyOutcome {
 }
 
 /// Writes the confirmed candidates under the session I/O lock. The classification shown in the
-/// confirmation dialog was made without the lock, so it is re-checked here: new files are created
+/// confirmation dialog predates user confirmation, so it is re-checked here: new files are created
 /// with `create_new` (a file that appeared meanwhile is a conflict, never overwritten) and
-/// "same content" skips are re-hashed. One failed file does not stop the batch; every file that
-/// is on disk afterwards is indexed in one upsert.
+/// "same content" skips are re-hashed. Only successfully parsed files enter the index transaction.
 pub(super) fn apply_import_candidates(
     root: &Path,
     candidates: &[ImportCandidate],
 ) -> Result<ImportApplyOutcome, String> {
     let _io_guard = lock_codex_session_io("导入会话")?;
-    validate_import_lineage_locked(root, candidates)?;
+    validate_import_lineage_locked(candidates)?;
+    let existing = read_import_threads(
+        root,
+        candidates
+            .iter()
+            .filter(|c| c.index_on_import && c.action != ImportAction::Conflict)
+            .map(|c| c.manifest.id.as_str()),
+    )?;
     let state_db = codex_state_db_path_for_root(root)?;
     let state_backup_path = if state_db.exists()
         && candidates.iter().any(|candidate| {
@@ -1193,19 +1344,35 @@ pub(super) fn apply_import_candidates(
         skipped: 0,
         dependencies_imported: 0,
         dependencies_skipped: 0,
+        merged_dependencies: 0,
+        warnings: Vec::new(),
         conflicts: Vec::new(),
         errors: Vec::new(),
         sqlite_updated: 0,
         sqlite_error: None,
         state_backup_path,
     };
+    let mut disk = RolloutFiles::new(root);
     let mut indexed = Vec::new();
+    let mut merged = HashSet::<&String>::new();
     for candidate in candidates {
+        if candidate.action == ImportAction::Conflict {
+            continue;
+        }
+        if let Some(reason) =
+            disk.import_conflict(&candidate.manifest, &candidate.target_path, &existing)?
+        {
+            outcome
+                .conflicts
+                .push(import_conflict_json(candidate, &reason));
+            continue;
+        }
         match candidate.action {
             ImportAction::Import => match write_new_import_file(candidate) {
                 Ok(()) => {
                     if candidate.index_on_import {
                         outcome.imported += 1;
+                        merged.extend(&candidate.dependencies);
                         indexed.push((candidate, candidate.target_path.clone()));
                     } else {
                         outcome.dependencies_imported += 1;
@@ -1243,39 +1410,9 @@ pub(super) fn apply_import_candidates(
         }
     }
 
+    outcome.merged_dependencies = merged.len();
     if !indexed.is_empty() {
-        let index_entries = indexed
-            .iter()
-            .map(|(candidate, _)| {
-                let updated_at = candidate
-                    .manifest
-                    .updated_at
-                    .clone()
-                    .unwrap_or_else(now_string);
-                (
-                    candidate.manifest.id.clone(),
-                    candidate.manifest.title.clone(),
-                    updated_at,
-                )
-            })
-            .collect::<Vec<_>>();
-        if let Err(err) = append_session_index_entries(root, &index_entries) {
-            outcome.errors.push(err);
-        }
-    }
-
-    if state_db.exists() && !indexed.is_empty() {
-        let thread_metadata = indexed
-            .iter()
-            .map(|(candidate, path)| {
-                let summary = parse_session_file_for_list(path).unwrap_or_default();
-                thread_metadata_from_manifest(&candidate.manifest, path, &summary)
-            })
-            .collect::<Vec<_>>();
-        match upsert_state_threads(root, &thread_metadata) {
-            Ok(updated) => outcome.sqlite_updated = updated,
-            Err(err) => outcome.sqlite_error = Some(err),
-        }
+        update_import_indexes(root, &indexed, &existing, &mut outcome);
     }
 
     if !outcome.errors.is_empty() || outcome.sqlite_error.is_some() {
@@ -1287,13 +1424,98 @@ pub(super) fn apply_import_candidates(
                 "imported": outcome.imported,
                 "skipped": outcome.skipped,
                 "lateConflicts": outcome.conflicts.len(),
-                "indexedFiles": indexed.len(),
+                "indexCandidates": indexed.len(),
                 "errors": outcome.errors,
                 "sqliteError": outcome.sqlite_error
             }),
         );
     }
     Ok(outcome)
+}
+
+fn update_import_indexes(
+    root: &Path,
+    indexed: &[(&ImportCandidate, PathBuf)],
+    existing: &HashMap<String, ExistingThread>,
+    outcome: &mut ImportApplyOutcome,
+) {
+    let index = match read_existing_session_index(root, &mut outcome.warnings) {
+        Ok(index) => index,
+        Err(err) => {
+            outcome
+                .errors
+                .push(format!("{err}；会话文件已保留，未更新名称和数据库索引"));
+            return;
+        }
+    };
+    let mut metadata = Vec::with_capacity(indexed.len());
+    let mut entries = Vec::new();
+    for (candidate, path) in indexed {
+        let session = &candidate.manifest;
+        let summary = match parse_session_file_for_list(path) {
+            Ok(summary)
+                if summary.parse_error.is_none() && summary.id.as_ref() == Some(&session.id) =>
+            {
+                summary
+            }
+            Ok(summary) => {
+                outcome.errors.push(format!(
+                    "会话摘要无效 {}: {}，未写入索引",
+                    path.display(),
+                    summary.parse_error.as_deref().unwrap_or("会话 ID 不匹配")
+                ));
+                continue;
+            }
+            Err(err) => {
+                outcome.errors.push(format!("{err}，未写入索引"));
+                continue;
+            }
+        };
+        let mut item = thread_metadata_from_manifest(session, path, &summary);
+        let local = index
+            .as_ref()
+            .and_then(|index| session_index_entry(index, &session.id));
+        let local_name = local.and_then(|entry| entry.thread_name.as_ref());
+        item.repair_only = candidate.action == ImportAction::SkipSame;
+        if item.repair_only {
+            let name = existing
+                .get(&session.id)
+                .and_then(|row| row.name.clone())
+                .or_else(|| local_name.cloned());
+            if let Some(name) = name {
+                item.title = name.clone();
+                item.name = Some(name);
+            }
+        }
+        if let Some(name) = &item.name {
+            let keep_local = item.repair_only
+                && local.is_some_and(|entry| entry.thread_name.is_some() || entry.title.is_some());
+            if !keep_local && local_name != Some(name) {
+                entries.push((
+                    session.id.clone(),
+                    name.clone(),
+                    session.updated_at.clone().unwrap_or_else(now_string),
+                ));
+            }
+        }
+        metadata.push(item);
+    }
+    match upsert_state_threads(root, &metadata) {
+        Ok(updated) => outcome.sqlite_updated = updated,
+        Err(err) => {
+            outcome.sqlite_error = Some(err);
+            return;
+        }
+    }
+    if index.is_none() {
+        outcome
+            .warnings
+            .push("session_index.jsonl 不存在，已跳过名称索引回写，未新建文件".to_string());
+    } else if let Err(err) = append_session_index_entries(root, &entries) {
+        outcome
+            .errors
+            .push(format!("{err}；会话文件已保留，重新导入可补写名称索引"));
+    }
 }
 
 enum ImportWriteError {
@@ -1372,33 +1594,22 @@ fn existing_import_file(
         }
     };
     validate_session_file_path(root, &path)?;
+    if !is_compressed_rollout(&path) {
+        let compressed = compressed_rollout_path(logical_path);
+        if compressed
+            .try_exists()
+            .map_err(|err| format!("检查压缩会话失败 {}: {err}", compressed.display()))?
+        {
+            return Err(format!(
+                "会话同时存在明文和压缩副本，无法确认导入目标: {}",
+                logical_path.display()
+            ));
+        }
+    }
     let sha = open_rollout(&path)
         .and_then(sha256_reader)
         .map_err(|err| format!("读取会话文件失败 {}: {err}", path.display()))?;
     Ok(Some((path, sha)))
-}
-
-#[cfg(test)]
-pub(super) fn build_import_candidate(
-    root: &Path,
-    archive: &ZipArchiveLite,
-    session: &ManifestSession,
-) -> Result<ImportCandidate, String> {
-    let (relative, data) = read_validated_archive_entry(archive, session, true)?;
-    let target_path = root.join(relative);
-    let _io_guard = lock_codex_session_io("检查会话导入冲突")?;
-    let action = match existing_import_file(root, &target_path)? {
-        Some((_, sha)) if sha == session.sha256 => ImportAction::SkipSame,
-        Some(_) => ImportAction::Conflict,
-        None => ImportAction::Import,
-    };
-    Ok(ImportCandidate {
-        manifest: session.clone(),
-        data,
-        target_path,
-        action,
-        index_on_import: true,
-    })
 }
 
 fn validate_manifest(manifest: &ExportManifest) -> Result<(), String> {
@@ -1443,98 +1654,50 @@ fn validate_rollout_identity(
     relative_path: &Path,
     expected_id: &str,
     index_on_import: bool,
-) -> Result<(), String> {
-    let line = data
-        .split(|byte| *byte == b'\n')
-        .find(|line| !line.is_empty())
-        .ok_or_else(|| "会话文件为空".to_string())?;
-    let value: Value =
-        serde_json::from_slice(line).map_err(|err| format!("会话首行 JSON 无效: {err}"))?;
-    let actual_id = value.pointer("/payload/id").and_then(Value::as_str);
+) -> Result<Value, String> {
+    let value = rollout_header(data)?;
     let expected_meta_id = match parse_rollout_file_ids(relative_path) {
-        Some(ids) if ids.is_rotated_segment && !index_on_import => {
-            if expected_id != ids.file_id && expected_id != ids.session_id {
+        Some(ids) => {
+            let segment_alias =
+                !index_on_import && ids.is_rotated_segment && expected_id == ids.file_id;
+            if expected_id != ids.session_id && !segment_alias {
                 return Err(format!(
-                    "会话分段 ID 不匹配，manifest 要求 {expected_id}，文件名记录 {}",
-                    ids.file_id
+                    "会话 ID 不匹配，要求 {expected_id}，文件名记录 {}",
+                    ids.session_id
                 ));
             }
             ids.session_id
         }
-        _ => expected_id,
+        None => expected_id,
     };
-    if value.get("type").and_then(Value::as_str) != Some("session_meta")
-        || actual_id != Some(expected_meta_id)
-    {
+    let actual_id = session_meta_id(&value)?;
+    if actual_id != expected_meta_id {
         return Err(format!(
-            "会话 ID 不匹配，manifest 要求 {expected_meta_id}，文件记录 {}",
-            actual_id.unwrap_or("未知")
+            "会话 ID 不匹配，要求 {expected_meta_id}，payload.id 为 {actual_id}"
         ));
     }
-    Ok(())
+    Ok(value)
 }
 
 #[cfg(test)]
 pub(super) fn validate_import_lineage(
-    root: &Path,
+    _root: &Path,
     candidates: &[ImportCandidate],
 ) -> Result<(), String> {
     let _io_guard = lock_codex_session_io("检查导入会话历史依赖")?;
-    validate_import_lineage_locked(root, candidates)
+    validate_import_lineage_locked(candidates)
 }
 
-fn validate_import_lineage_locked(
-    root: &Path,
-    candidates: &[ImportCandidate],
-) -> Result<(), String> {
-    let included = candidates
-        .iter()
-        .filter(|candidate| candidate.action != ImportAction::Conflict)
-        .map(|candidate| {
-            let relative = PathBuf::from(&candidate.manifest.relative_path);
-            let key = rollout_reference_id(&relative, &candidate.manifest.id);
-            (key, (relative, candidate.data.as_slice()))
-        })
-        .collect::<HashMap<_, _>>();
-    let mut pending = Vec::new();
+// The confirmation step receives only immutable, self-contained snapshots. Never resolve a
+// second, potentially different, set of parents after the user has confirmed the import.
+fn validate_import_lineage_locked(candidates: &[ImportCandidate]) -> Result<(), String> {
     for candidate in candidates {
-        pending.extend(history_bases(&candidate.data)?);
-    }
-    let mut checked = HashSet::new();
-    while let Some(history) = pending.pop() {
-        let key = (
-            history.thread_id.clone(),
-            history.end_ordinal_exclusive,
-            history.end_byte_offset,
-        );
-        if !checked.insert(key) {
-            continue;
+        if history_base(&rollout_header(&candidate.data)?)?.is_some() {
+            return Err(format!(
+                "导入会话 {} 仍含未合并的历史依赖",
+                candidate.manifest.id
+            ));
         }
-        let (relative, data) = match included.get(history.thread_id.as_str()) {
-            Some((relative, data)) => (relative.clone(), data.to_vec()),
-            None => {
-                let (path, relative) = find_rollout_by_id(root, &history.thread_id)?;
-                let (_, metadata) = resolve_rollout_file(&path)
-                    .map_err(|err| format!("历史依赖 {} 不可读: {err}", history.thread_id))?;
-                if metadata.len() > ZIP_V1_MAX_BYTES {
-                    return Err(format!("历史依赖 {} 超出大小限制", history.thread_id));
-                }
-                validate_session_file_path(root, &path)?;
-                let reader = open_rollout(&path)
-                    .map_err(|err| format!("历史依赖 {} 不可读: {err}", history.thread_id))?;
-                let mut data = Vec::new();
-                reader
-                    .take(ZIP_V1_MAX_BYTES.saturating_add(1))
-                    .read_to_end(&mut data)
-                    .map_err(|err| format!("历史依赖 {} 不可读: {err}", history.thread_id))?;
-                if data.len() as u64 > ZIP_V1_MAX_BYTES {
-                    return Err(format!("历史依赖 {} 超出大小限制", history.thread_id));
-                }
-                (relative, data)
-            }
-        };
-        validate_history_base_file(&data, &relative, &history.thread_id, &history)?;
-        pending.extend(history_bases(&data)?);
     }
     Ok(())
 }
@@ -1543,6 +1706,42 @@ fn validate_import_lineage_locked(
 mod tests {
     use super::*;
     use crate::session_manager::backup::unique_backup_id;
+
+    #[test]
+    fn unmodified_rollouts_reuse_the_original_allocation() {
+        let mut batch = RolloutBatch::default();
+        let session = prepared_file(PathBuf::new(), 0).session;
+        let relative = PathBuf::from(&session.relative_path);
+        let data = br#"{"type":"session_meta","payload":{"id":"fixture"}}"#.to_vec();
+        let original = data.as_ptr();
+        batch.add(session, relative, data, true).unwrap();
+        let entries = batch
+            .flatten(
+                &mut RolloutFiles::new(Path::new(".")),
+                HistorySource::Original,
+            )
+            .unwrap();
+        assert_eq!(entries[0].1.as_ptr(), original);
+    }
+
+    #[test]
+    fn explicit_settings_override_the_segment_provider_and_existing_origins_survive() {
+        let mut context = UsageContext::default();
+        context.observe(&mut json!({"type":"session_meta","payload":{"model_provider":"openai"}}));
+        context.observe(&mut json!({"type":"event_msg","payload":{
+            "type":"thread_settings_applied",
+            "thread_settings":{"model_provider_id":"api","model":"gpt-6.2-sol","service_tier":"priority"}
+        }}));
+        let mut record = json!({"type":"token_usage_record","payload":{"thread_id":"thread"}});
+        context.observe(&mut record);
+        UsageContext::default().observe(&mut record);
+        assert_eq!(
+            record["codex_switch_origin"],
+            json!({
+                "provider":"api","model":"gpt-6.2-sol","service_tier":"priority","thread_id":"thread"
+            })
+        );
+    }
 
     #[test]
     fn manifest_accepts_legacy_v1_and_new_v2_formats() {
@@ -1571,6 +1770,7 @@ mod tests {
             path,
             session: ManifestSession {
                 id: "fixture".to_string(),
+                name: None,
                 title: "fixture".to_string(),
                 updated_at: None,
                 status: "active".to_string(),

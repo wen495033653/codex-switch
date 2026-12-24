@@ -35,6 +35,7 @@ fn temp_path(name: &str) -> PathBuf {
 
 fn sample_thread_metadata(rollout_path: PathBuf) -> ThreadMetadata {
     ThreadMetadata {
+        repair_only: false,
         id: "thread-1".to_string(),
         rollout_path,
         created_at: 1_700_000_000,
@@ -1939,6 +1940,94 @@ fn legacy_migration_writes_its_marker_and_runs_once() {
     assert_eq!(second, marker_report);
 }
 
+type ArchiveItem = (ManifestSession, Vec<u8>);
+
+fn archive_item(id: &str, data: Vec<u8>) -> ArchiveItem {
+    (
+        ManifestSession {
+            id: id.to_owned(),
+            name: None,
+            title: format!("title-{id}"),
+            updated_at: None,
+            status: "active".to_owned(),
+            relative_path: format!("sessions/rollout-{id}.jsonl"),
+            size_bytes: data.len() as u64,
+            sha256: sha256_bytes(&data),
+        },
+        data,
+    )
+}
+
+fn session_archive(
+    path: &Path,
+    version: u32,
+    sessions: Vec<ArchiveItem>,
+    dependencies: Vec<ArchiveItem>,
+) -> ZipArchiveLite {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut manifest = json!({
+        "format":"codex-context-manager", "version":version,
+        "exported_at":"2026-12-23T01:31:23Z", "source_os":"macos",
+        "sessions":sessions.iter().map(|(s, _)| s).collect::<Vec<_>>(),
+    });
+    if version == 2 {
+        manifest["dependencies"] = json!(dependencies.iter().map(|(s, _)| s).collect::<Vec<_>>());
+    }
+    let mut entries = vec![(
+        "manifest.json".to_owned(),
+        serde_json::to_vec(&manifest).unwrap(),
+    )];
+    entries.extend(
+        sessions
+            .into_iter()
+            .chain(dependencies)
+            .map(|(session, data)| (session.relative_path, data)),
+    );
+    write_zip_store(path, &entries).unwrap();
+    ZipArchiveLite::open(path).unwrap()
+}
+
+fn bundle_archive(path: &Path, bundle: &ExportBundle) -> ZipArchiveLite {
+    let sessions = bundle
+        .sessions
+        .iter()
+        .cloned()
+        .zip(bundle.entries.iter().map(|(_, data)| data.clone()))
+        .collect();
+    session_archive(path, 2, sessions, vec![])
+}
+
+fn paginated(id: &str, base: Option<(&str, u64, usize)>, messages: &[&str]) -> Vec<u8> {
+    let start = base.map_or(0, |(_, end, _)| end);
+    let mut payload = json!({"id":id, "history_mode":"paginated"});
+    if let Some((parent, end, bytes)) = base {
+        payload["history_base"] =
+            json!({"thread_id":parent, "end_ordinal_exclusive":end, "end_byte_offset":bytes});
+    }
+    let mut data = format!(
+        "{}\n",
+        json!({"ordinal":start, "type":"session_meta", "payload":payload})
+    );
+    for (index, message) in messages.iter().enumerate() {
+        data.push_str(&format!(
+            "{}\n",
+            json!({
+                "ordinal":start + index as u64 + 1, "type":"event_msg",
+                "payload":{"type":"user_message","message":message}
+            })
+        ));
+    }
+    data.into_bytes()
+}
+
+fn events(data: &[u8]) -> Vec<Value> {
+    std::str::from_utf8(data)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
 #[test]
 fn export_bundle_manifest_matches_exported_bytes_and_imports_cleanly() {
     let base = temp_path("export-bundle");
@@ -1980,14 +2069,14 @@ fn export_bundle_manifest_matches_exported_bytes_and_imports_cleanly() {
     )
     .unwrap();
     let zip_path = base.join("export.zip");
-    write_zip_store(&zip_path, &bundle.entries).unwrap();
-    let archive = ZipArchiveLite::open(&zip_path).unwrap();
-    let candidates = bundle
-        .sessions
-        .iter()
-        .map(|session| build_import_candidate(&target_root, &archive, session).unwrap())
-        .collect::<Vec<_>>();
-    let repeat = build_import_candidate(&source_root, &archive, &bundle.sessions[1]).unwrap();
+    let archive = bundle_archive(&zip_path, &bundle);
+    let candidates = prepare_import_candidates_from_archive(&target_root, &archive)
+        .unwrap()
+        .candidates;
+    let repeat = prepare_import_candidates_from_archive(&source_root, &archive)
+        .unwrap()
+        .candidates
+        .remove(1);
     let repeat_action = repeat.action;
     let outcome = apply_import_candidates(&target_root, &candidates).unwrap();
     let repeat_outcome = apply_import_candidates(&source_root, &[repeat]).unwrap();
@@ -2111,13 +2200,10 @@ fn export_v2_includes_recursive_paginated_history_dependencies() {
     );
 
     let zip_path = base.join("lineage.zip");
-    write_zip_store(&zip_path, &bundle.entries).unwrap();
-    let archive = ZipArchiveLite::open(&zip_path).unwrap();
-    let candidates = bundle
-        .sessions
-        .iter()
-        .map(|session| build_import_candidate(&target_root, &archive, session).unwrap())
-        .collect::<Vec<_>>();
+    let archive = bundle_archive(&zip_path, &bundle);
+    let candidates = prepare_import_candidates_from_archive(&target_root, &archive)
+        .unwrap()
+        .candidates;
     assert!(validate_import_lineage(&target_root, &candidates).is_ok());
     assert!(!target_root.join(&child_path).exists());
     let outcome = apply_import_candidates(&target_root, &candidates).unwrap();
@@ -2138,11 +2224,14 @@ fn export_v2_includes_recursive_paginated_history_dependencies() {
         end_ordinal_exclusive: 3,
         end_byte_offset: parent_data.len() as u64,
     };
-    assert!(
-        validate_history_base_file(&parent_data, &parent_path, parent_id, &invalid)
-            .unwrap_err()
-            .contains("序号边界")
-    );
+    assert!(validate_history_base_file(
+        &parent_data,
+        &parent_path,
+        &invalid,
+        HistorySource::Original
+    )
+    .unwrap_err()
+    .contains("序号边界"));
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -2232,13 +2321,10 @@ fn export_and_import_support_rotated_segments_and_drifted_history_offsets() {
     assert_eq!(flattened[4]["payload"]["message"], json!("forked child"));
 
     let zip_path = base.join("rotated.zip");
-    write_zip_store(&zip_path, &bundle.entries).unwrap();
-    let archive = ZipArchiveLite::open(&zip_path).unwrap();
-    let candidates = bundle
-        .sessions
-        .iter()
-        .map(|session| build_import_candidate(&target_root, &archive, session).unwrap())
-        .collect::<Vec<_>>();
+    let archive = bundle_archive(&zip_path, &bundle);
+    let candidates = prepare_import_candidates_from_archive(&target_root, &archive)
+        .unwrap()
+        .candidates;
     validate_import_lineage(&target_root, &candidates).unwrap();
     let outcome = apply_import_candidates(&target_root, &candidates).unwrap();
     assert_eq!(outcome.imported, 1);
@@ -2270,11 +2356,14 @@ fn export_and_import_support_rotated_segments_and_drifted_history_offsets() {
         end_ordinal_exclusive: 7,
         end_byte_offset: seg2_data.len() as u64 + 3,
     };
-    assert!(
-        validate_history_base_file(&seg2_data, &seg2_path, seg2_id, &truncated)
-            .unwrap_err()
-            .contains("序号边界")
-    );
+    assert!(validate_history_base_file(
+        &seg2_data,
+        &seg2_path,
+        &truncated,
+        HistorySource::Original
+    )
+    .unwrap_err()
+    .contains("序号边界"));
     fs::remove_dir_all(base).unwrap();
 }
 
@@ -2319,6 +2408,7 @@ fn import_legacy_v2_dependencies_flattens_history_and_preserves_session_name() {
         "source_os": "macos",
         "sessions": [{
             "id": child_id,
+            "name": title,
             "title": title,
             "updated_at": "2026-12-22T09:50:19.238Z",
             "status": "active",
@@ -2364,6 +2454,7 @@ fn import_legacy_v2_dependencies_flattens_history_and_preserves_session_name() {
     .unwrap();
 
     let connection = create_current_state_db(&target_root);
+    fs::write(target_root.join("session_index.jsonl"), "").unwrap();
     connection
         .execute("ALTER TABLE threads ADD COLUMN name TEXT", [])
         .unwrap();
@@ -2434,6 +2525,783 @@ fn import_legacy_v2_dependencies_flattens_history_and_preserves_session_name() {
     fs::remove_dir_all(base).unwrap();
 }
 
+#[test]
+fn legacy_import_refuses_a_renumbered_local_parent_and_accepts_only_the_original_boundary() {
+    let root = temp_path("local-history");
+    let ancestor = paginated("a", None, &["A1"]);
+    let parent_base = Some(("a", 2, ancestor.len()));
+    let fork = paginated("p", parent_base, &["P1"]).len();
+    let parent = paginated("p", parent_base, &["P1", "P2"]);
+    let archive = session_archive(
+        &root.join("parent.zip"),
+        2,
+        vec![archive_item("p", parent.clone())],
+        vec![archive_item("a", ancestor.clone())],
+    );
+    let prepared = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    let result = apply_import_candidates(&root, &prepared.candidates).unwrap();
+    assert_eq!(result.imported, 1);
+    let child = paginated("c", Some(("p", 4, fork)), &["C1"]);
+    let old = session_archive(
+        &root.join("v1.zip"),
+        1,
+        vec![archive_item("c", child)],
+        vec![],
+    );
+    let parent_path = root.join("sessions/rollout-p.jsonl");
+    let flattened = fs::read(&parent_path).unwrap();
+    assert_eq!(events(&flattened)[3]["payload"]["message"], "P2");
+    let error = prepare_import_candidates_from_archive(&root, &old)
+        .err()
+        .unwrap();
+    assert!(error.contains("原始分页边界"), "{error}");
+    // A v6.0.20 flattened file predates the marker. Its continuous 0..4 cannot recover a
+    // drifted byte offset. A marked file cannot be trusted even at a coinciding offset.
+    let unmarked = paginated("p", None, &["A1", "P1", "P2"]);
+    assert_ne!(fork, unmarked.len());
+    fs::write(&parent_path, &unmarked).unwrap();
+    assert!(prepare_import_candidates_from_archive(&root, &old).is_err());
+    let coincidence = HistoryBase {
+        thread_id: "p".to_owned(),
+        end_ordinal_exclusive: 4,
+        end_byte_offset: flattened.len() as u64,
+    };
+    assert!(validate_history_base_file(
+        &flattened,
+        &parent_path,
+        &coincidence,
+        HistorySource::LocalFallback
+    )
+    .is_err());
+    assert!(!root.join("sessions/rollout-c.jsonl").exists());
+
+    fs::write(&parent_path, parent).unwrap();
+    fs::write(
+        root.join("sessions/rollout-a.JsOnL.ZST"),
+        zstd::encode_all(ancestor.as_slice(), 0).unwrap(),
+    )
+    .unwrap();
+    let prepared = prepare_import_candidates_from_archive(&root, &old).unwrap();
+    assert_eq!(prepared.merged_dependencies, 2);
+    let rows = events(&prepared.candidates[0].data);
+    assert_eq!(
+        rows[1..]
+            .iter()
+            .map(|row| row["payload"]["message"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["A1", "P1", "C1"]
+    );
+    let outcome = apply_import_candidates(&root, &prepared.candidates).unwrap();
+    assert_eq!((outcome.imported, outcome.merged_dependencies), (1, 2));
+    let repeat = prepare_import_candidates_from_archive(&root, &old).unwrap();
+    assert_eq!(repeat.merged_dependencies, 0);
+    assert_eq!(
+        apply_import_candidates(&root, &repeat.candidates)
+            .unwrap()
+            .merged_dependencies,
+        0
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exact_and_recovered_prefixes_ignore_every_byte_after_the_fork() {
+    let root = temp_path("fork-prefix");
+    let prefix = String::from_utf8(paginated("p", None, &["中文🧩"]))
+        .unwrap()
+        .replace('\n', "\r\n")
+        .into_bytes();
+    let mut parent = prefix.clone();
+    parent.extend_from_slice(b"{\"ordinal\":1,\"type\":\"event_msg\",\"payload\":{}}\n{\"type\":\"event_msg\"}\n{\"unfinished\":");
+    parent.resize(1024 * 1024, b'x');
+    let targets = [("exact", prefix.len()), ("drift", prefix.len() - 1)]
+        .into_iter()
+        .map(|(id, offset)| archive_item(id, paginated(id, Some(("p", 2, offset)), &["fork"])))
+        .collect();
+    let archive = session_archive(
+        &root.join("bundle.zip"),
+        2,
+        targets,
+        vec![archive_item("p", parent)],
+    );
+    let prepared = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    for candidate in &prepared.candidates {
+        let rows = events(&candidate.data);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1]["payload"]["message"], "中文🧩");
+        assert_eq!(rows[2]["payload"]["message"], "fork");
+        assert!(
+            candidate.data.capacity() < 4096,
+            "不应为未读取的 1 MiB 尾部预分配"
+        );
+    }
+    assert_eq!(
+        apply_import_candidates(&root, &prepared.candidates)
+            .unwrap()
+            .merged_dependencies,
+        1
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn pagination_rejects_gaps_duplicates_missing_ordinals_and_cycles_before_writes() {
+    let root = temp_path("bad-ordinals");
+    let parent = paginated("p", None, &["before"]);
+    let base = Some(("p", 2, parent.len()));
+    let valid = paginated("c", base, &["after"]);
+    for (index, (old, new)) in [(3, Some(4)), (3, Some(2)), (2, Some(3)), (3, None)]
+        .into_iter()
+        .enumerate()
+    {
+        let mut rows = events(&valid);
+        let row = &mut rows[old - 2];
+        if let Some(new) = new {
+            row["ordinal"] = json!(new);
+        } else {
+            row.as_object_mut().unwrap().remove("ordinal");
+        }
+        let broken = format!("{}\n{}\n", rows[0], rows[1]).into_bytes();
+        let archive = session_archive(
+            &root.join(format!("{index}.zip")),
+            2,
+            vec![archive_item("c", broken)],
+            vec![archive_item("p", parent.clone())],
+        );
+        let error = prepare_import_candidates_from_archive(&root, &archive)
+            .err()
+            .unwrap();
+        assert!(error.contains("分页序号"), "{error}");
+    }
+    let mut middle = events(&paginated("m", base, &["M1", "M2"]));
+    middle[2]["ordinal"] = json!(5);
+    let middle = format!("{}\n{}\n{}\n", middle[0], middle[1], middle[2]).into_bytes();
+    let archive = session_archive(
+        &root.join("middle.zip"),
+        2,
+        vec![archive_item(
+            "c",
+            paginated("c", Some(("m", 6, middle.len())), &[]),
+        )],
+        vec![archive_item("p", parent.clone()), archive_item("m", middle)],
+    );
+    assert!(prepare_import_candidates_from_archive(&root, &archive)
+        .err()
+        .unwrap()
+        .contains("不连续"));
+
+    let broken = String::from_utf8(parent)
+        .unwrap()
+        .replace("\"ordinal\":1", "\"ordinal\":2");
+    let archive = session_archive(
+        &root.join("no-base.zip"),
+        2,
+        vec![archive_item("p", broken.into_bytes())],
+        vec![],
+    );
+    assert!(prepare_import_candidates_from_archive(&root, &archive)
+        .err()
+        .unwrap()
+        .contains("不连续"));
+    for next in ["a", "b"] {
+        let archive = session_archive(
+            &root.join("cycle.zip"),
+            2,
+            vec![archive_item("a", paginated("a", Some((next, 2, 1)), &[]))],
+            vec![archive_item("b", paginated("b", Some(("a", 2, 1)), &[]))],
+        );
+        let error = prepare_import_candidates_from_archive(&root, &archive)
+            .err()
+            .unwrap();
+        assert!(error.contains("循环引用"), "{error}");
+    }
+    assert!(!root.join("sessions").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn dependency_count_tracks_shared_forks_and_excludes_unused_skipped_and_late_conflicts() {
+    let root = temp_path("shared-forks");
+    let early = paginated("parent", None, &["first"]);
+    let parent = paginated("parent", None, &["first", "second"]);
+    let mut targets = Vec::new();
+    for (id, end, offset) in [("left", 2, early.len()), ("right", 3, parent.len())] {
+        targets.push(archive_item(
+            id,
+            paginated(id, Some(("parent", end, offset)), &[id]),
+        ));
+    }
+    let archive = session_archive(
+        &root.join("forks.zip"),
+        2,
+        targets,
+        vec![
+            archive_item("parent", parent),
+            archive_item("unused", paginated("unused", None, &[])),
+        ],
+    );
+    let prepared = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    assert_eq!(prepared.merged_dependencies, 1);
+    assert_eq!(events(&prepared.candidates[0].data).len(), 3);
+    assert_eq!(
+        events(&prepared.candidates[1].data)[2]["payload"]["message"],
+        "second"
+    );
+    fs::create_dir_all(root.join("sessions")).unwrap();
+    for candidate in &prepared.candidates {
+        fs::write(&candidate.target_path, b"late file").unwrap();
+    }
+    let outcome = apply_import_candidates(&root, &prepared.candidates).unwrap();
+    assert_eq!(
+        (outcome.conflicts.len(), outcome.merged_dependencies),
+        (2, 0)
+    );
+    let repeat = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    assert_eq!((repeat.conflicts.len(), repeat.merged_dependencies), (2, 0));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn v1_title_only_and_v2_native_names_round_trip_without_promoting_previews() {
+    let root = temp_path("native-names");
+    let target = root.join("target");
+    let source = root.join("source");
+    let db = create_current_state_db(&source);
+    db.execute("ALTER TABLE threads ADD COLUMN name TEXT", [])
+        .unwrap();
+    let v1 = session_archive(
+        &root.join("v1.zip"),
+        1,
+        vec![archive_item(
+            "legacy",
+            test_session_content("legacy", "first message").into_bytes(),
+        )],
+        vec![],
+    );
+    let manifest: Value = serde_json::from_slice(&v1.read_entry("manifest.json").unwrap()).unwrap();
+    assert!(manifest.get("dependencies").is_none());
+    assert!(manifest["sessions"][0].get("name").is_none());
+    let prepared = prepare_import_candidates_from_archive(&source, &v1).unwrap();
+    let result = apply_import_candidates(&source, &prepared.candidates).unwrap();
+    assert!(result.sqlite_error.is_none());
+    assert_eq!(result.imported, 1);
+    assert!(!source.join("session_index.jsonl").exists());
+    let mut paths = vec!["sessions/rollout-legacy.jsonl".to_owned()];
+    for (id, name, preview) in [
+        ("renamed", Some("数据库新名称"), "other"),
+        ("indexed", None, "from index"),
+        (
+            "preview",
+            None,
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ",
+        ),
+        ("019f0000-0000-7000-8000-000000000011", None, ""),
+    ] {
+        let relative = format!("sessions/rollout-{id}.JSONL");
+        let path = write_test_session(&source, Path::new(&relative), id, preview);
+        db.execute(
+            "INSERT INTO threads(id,rollout_path,name,preview) VALUES (?1,?2,?3,?4)",
+            params![id, path.to_string_lossy(), name, preview],
+        )
+        .unwrap();
+        paths.push(relative);
+    }
+    fs::write(
+        source.join("session_index.jsonl"),
+        concat!(
+            "{\"id\":\"renamed\",\"thread_name\":\"陈旧名称\"}\n",
+            "{\"id\":\"indexed\",\"thread_name\":\"索引名称\"}\n",
+            "{\"id\":\"legacy\",\"title\":\"旧包展示标题\"}\n"
+        ),
+    )
+    .unwrap();
+    let bundle = collect_export_bundle(&source, paths).unwrap();
+    assert_eq!(bundle.sessions.len(), 5, "{:?}", bundle.errors);
+    assert_eq!(bundle.sessions[0].name, None);
+    assert_eq!(bundle.sessions[1].title, "数据库新名称");
+    assert_eq!(bundle.sessions[1].name.as_deref(), Some("数据库新名称"));
+    assert_eq!(bundle.sessions[2].name.as_deref(), Some("索引名称"));
+    assert!(bundle.sessions[3].title.ends_with('…'));
+    assert_eq!(bundle.sessions[4].title, bundle.sessions[4].id);
+    assert!(bundle.sessions[3..].iter().all(|s| s.name.is_none()));
+    let v2 = bundle_archive(&root.join("v2.zip"), &bundle);
+    let db2 = create_current_state_db(&target);
+    db2.execute("ALTER TABLE threads ADD COLUMN name TEXT", [])
+        .unwrap();
+    fs::write(target.join("session_index.jsonl"), "").unwrap();
+    let prepared = prepare_import_candidates_from_archive(&target, &v2).unwrap();
+    let result = apply_import_candidates(&target, &prepared.candidates).unwrap();
+    assert_eq!((result.imported, result.sqlite_updated), (5, 5));
+    let names = read_session_index(&target, &mut Vec::new());
+    for session in &bundle.sessions {
+        let fields: (Option<String>, String) = db2
+            .query_row(
+                "SELECT name,title FROM threads WHERE id=?1",
+                [&session.id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(fields, (session.name.clone(), session.title.clone()));
+        assert_eq!(session_index_name(&names, &session.id), session.name);
+    }
+    drop((db, db2));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn skip_same_repairs_only_missing_names_and_keeps_both_local_renames() {
+    let root = temp_path("keep-local-rename");
+    let db = create_current_state_db(&root);
+    db.execute("ALTER TABLE threads ADD COLUMN name TEXT", [])
+        .unwrap();
+    let mut input = archive_item("a", paginated("a", None, &[]));
+    input.0.name = Some("原生名称".to_owned());
+    let archive = session_archive(&root.join("names.zip"), 2, vec![input], vec![]);
+    let index = root.join("session_index.jsonl");
+    let import = || {
+        let prepared = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+        let outcome = apply_import_candidates(&root, &prepared.candidates).unwrap();
+        assert!(outcome.errors.is_empty() && outcome.sqlite_error.is_none());
+        outcome
+    };
+    let names = || {
+        db.query_row("SELECT name,title,cwd FROM threads WHERE id='a'", [], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })
+        .unwrap()
+    };
+    let first = import();
+    assert_eq!(first.imported, 1);
+    assert!(first.warnings.iter().any(|w| w.contains("未新建")));
+    assert!(!index.exists());
+    assert_eq!(names().0, "原生名称");
+    db.execute(
+        "UPDATE threads SET name='本机名称', title='本机标题',cwd='local'",
+        [],
+    )
+    .unwrap();
+    fs::write(&index, "").unwrap();
+    let second = import();
+    assert_eq!((second.skipped, second.sqlite_updated), (1, 0));
+    assert_eq!(
+        session_index_name(&read_session_index(&root, &mut Vec::new()), "a").as_deref(),
+        Some("本机名称")
+    );
+    let local = "{\"id\":\"a\",\"thread_name\":\"本机索引名称\"}\n";
+    fs::write(&index, local).unwrap();
+    let mut repeat = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    repeat.candidates[0].manifest.name = None;
+    repeat.candidates[0].manifest.title = "未命名会话".to_owned();
+    assert_eq!(
+        apply_import_candidates(&root, &repeat.candidates)
+            .unwrap()
+            .skipped,
+        1
+    );
+    assert_eq!(import().sqlite_updated, 0);
+    assert_eq!(
+        names(),
+        (
+            "本机名称".to_owned(),
+            "本机标题".to_owned(),
+            "local".to_owned()
+        )
+    );
+    assert_eq!(fs::read_to_string(&index).unwrap(), local);
+    db.execute("UPDATE threads SET name=NULL", []).unwrap();
+    assert_eq!(import().sqlite_updated, 1);
+    assert_eq!(names().0, "本机索引名称");
+    db.execute("UPDATE threads SET title=''", []).unwrap();
+    assert_eq!(import().sqlite_updated, 1);
+    assert_eq!(names().1, "本机索引名称");
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sqlite_failure_leaves_the_existing_index_untouched_and_same_import_repairs_it() {
+    let root = temp_path("index-repair");
+    let db = create_current_state_db(&root);
+    db.execute_batch("CREATE TRIGGER reject_import BEFORE INSERT ON threads BEGIN SELECT RAISE(ABORT, 'fixture reject'); END;").unwrap();
+    let mut session = archive_item("a", paginated("a", None, &["first"]));
+    session.0.name = Some("原生名称".to_owned());
+    let archive = session_archive(&root.join("bundle.zip"), 2, vec![session], vec![]);
+    let index = root.join("session_index.jsonl");
+    let bad = b"{invalid}\n\xff\n";
+    fs::write(&index, bad).unwrap();
+    let prepared = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    let first = apply_import_candidates(&root, &prepared.candidates).unwrap();
+    assert!(first.sqlite_error.unwrap().contains("fixture reject"));
+    assert_eq!(fs::read(&index).unwrap(), bad);
+    assert!(prepared.candidates[0].target_path.exists());
+    db.execute_batch("DROP TRIGGER reject_import").unwrap();
+    let prepared = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    let retry = apply_import_candidates(&root, &prepared.candidates).unwrap();
+    assert_eq!((retry.skipped, retry.sqlite_updated), (1, 1));
+    assert!(retry
+        .warnings
+        .iter()
+        .any(|w| w.contains("JSON") && w.contains("UTF-8")));
+    assert_eq!(
+        session_index_name(&read_session_index(&root, &mut Vec::new()), "a").as_deref(),
+        Some("原生名称")
+    );
+    assert_eq!(
+        db.query_row("SELECT title FROM threads WHERE id='a'", [], |r| r
+            .get::<_, String>(0))
+            .unwrap(),
+        "title-a"
+    );
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn failed_index_read_or_bad_summary_never_inserts_default_metadata() {
+    let root = temp_path("index-failure");
+    let db = create_current_state_db(&root);
+    let index = root.join("session_index.jsonl");
+    fs::create_dir(&index).unwrap();
+    let item = import_candidate(&root, "sessions/rollout-a.jsonl", "a", ImportAction::Import);
+    let outcome = apply_import_candidates(&root, &[item]).unwrap();
+    assert!(outcome
+        .errors
+        .iter()
+        .any(|err| err.contains("session_index.jsonl")));
+    assert_eq!(outcome.sqlite_updated, 0);
+    fs::rename(&index, root.join("broken-index")).unwrap();
+    fs::write(&index, "").unwrap();
+    let mut bad = import_candidate(&root, "sessions/rollout-b.jsonl", "b", ImportAction::Import);
+    bad.data =
+        b"{\"type\":\"session_meta\",\"payload\":{\"id\":\"b\"},\"codex_switch_target\":42}\n"
+            .to_vec();
+    bad.manifest.name = Some("invalid".to_owned());
+    let result = apply_import_candidates(&root, &[bad]).unwrap();
+    assert!(
+        result
+            .errors
+            .iter()
+            .any(|err| err.contains("rollout-b.jsonl")),
+        "{:?}",
+        result.errors
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM threads", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        0
+    );
+    assert_eq!(fs::read(&index).unwrap(), b"");
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn flattened_usage_preserves_each_provider_and_original_thread_without_inventing_settings() {
+    let root = temp_path("fork-billing");
+    let mut parent = Vec::new();
+    let mut child = Vec::new();
+    for (id, provider, start, bytes) in [
+        ("parent", "openai", 0, &mut parent),
+        ("child", "api", 3, &mut child),
+    ] {
+        let mut payload = json!({"id":id,"history_mode":"paginated","model_provider":provider});
+        if id == "child" {
+            payload["history_base"] =
+                json!({"thread_id":"parent","end_ordinal_exclusive":3,"end_byte_offset":1});
+        }
+        writeln!(bytes,"{}",json!({"ordinal":start,"type":"session_meta","timestamp":"2026-06-15T01:00:00Z","payload":payload})).unwrap();
+        let second = if start == 0 { 1 } else { 3 };
+        writeln!(bytes,"{}",json!({
+            "ordinal":start+1,"timestamp":format!("2026-06-15T01:00:0{second}Z"),"type":"turn_context",
+            "payload":{"turn_id":format!("turn-{id}"),"model":"gpt-6.2-sol"}
+        })).unwrap();
+        let usage = json!({
+            "input_tokens":300000, "cached_input_tokens":0, "output_tokens":0,
+            "reasoning_output_tokens":0, "total_tokens":300000
+        });
+        let record = json!({
+            "ordinal":start+2, "timestamp":format!("2026-06-15T01:00:0{}Z",second+1),
+            "type":"token_usage_record",
+            "payload":{
+                "thread_id":id, "session_id":id, "turn_id":format!("turn-{id}"),
+                "root_turn_id":format!("turn-{id}"), "response_id":format!("response-{id}"),
+                "usage":usage, "turn_token_usage":usage, "thread_token_usage":usage
+            }
+        });
+        writeln!(bytes, "{record}").unwrap();
+    }
+    let archive = session_archive(
+        &root.join("usage.zip"),
+        2,
+        vec![archive_item("child", child)],
+        vec![archive_item("parent", parent)],
+    );
+    let prepared = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    let outcome = apply_import_candidates(&root, &prepared.candidates).unwrap();
+    assert_eq!(outcome.imported, 1);
+    let imported = fs::read(&prepared.candidates[0].target_path).unwrap();
+    assert_eq!(
+        events(&imported),
+        events(include_bytes!("fixtures/flattened-usage.jsonl"))
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn exported_target_runtime_wins_even_after_more_than_240_ancestor_events() {
+    let root = temp_path("runtime");
+    let source = root.join("source");
+    drop(create_current_state_db(&source));
+    fs::create_dir_all(source.join("sessions")).unwrap();
+    let task = |ordinal, model, effort, approval, policy| {
+        json!({
+            "ordinal":ordinal, "type":"event_msg", "payload":{"type":"task_started",
+            "model":model,"effort":effort,"approval_policy":approval,"sandbox_policy":{"type":policy}}
+        })
+    };
+    let mut parent = paginated("p", None, &[]);
+    writeln!(
+        parent,
+        "{}",
+        task(1, "ancestor", "low", "never", "read-only")
+    )
+    .unwrap();
+    for ordinal in 2..=250 {
+        writeln!(parent,"{}",json!({"ordinal":ordinal,"type":"event_msg","payload":{"type":"user_message","message":"history"}})).unwrap();
+    }
+    let mut child = paginated("c", Some(("p", 251, parent.len())), &[]);
+    writeln!(
+        child,
+        "{}",
+        task(252, "target", "high", "on-request", "workspace-write")
+    )
+    .unwrap();
+    fs::write(source.join("sessions/rollout-p.jsonl"), &parent).unwrap();
+    fs::write(source.join("sessions/rollout-c.jsonl"), &child).unwrap();
+    let bundle =
+        collect_export_bundle(&source, vec!["sessions/rollout-c.jsonl".to_owned()]).unwrap();
+    let export = bundle_archive(&root.join("new.zip"), &bundle);
+    let old = session_archive(
+        &root.join("old.zip"),
+        2,
+        vec![archive_item("c", child)],
+        vec![archive_item("p", parent)],
+    );
+    for (target, archive) in [(root.join("new"), export), (root.join("old"), old)] {
+        let db = create_current_state_db(&target);
+        db.execute_batch(
+            "ALTER TABLE threads ADD COLUMN model TEXT;
+            ALTER TABLE threads ADD COLUMN reasoning_effort TEXT;
+            ALTER TABLE threads ADD COLUMN approval_mode TEXT;
+            ALTER TABLE threads ADD COLUMN sandbox_policy TEXT;",
+        )
+        .unwrap();
+        let prepared = prepare_import_candidates_from_archive(&target, &archive).unwrap();
+        assert_eq!(
+            apply_import_candidates(&target, &prepared.candidates)
+                .unwrap()
+                .sqlite_updated,
+            1
+        );
+        let runtime: (String,String,String,String,String) = db.query_row(
+            "SELECT model,reasoning_effort,approval_mode,sandbox_policy,preview FROM threads WHERE id='c'",[],
+            |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap();
+        assert_eq!(
+            runtime,
+            (
+                "target".into(),
+                "high".into(),
+                "on-request".into(),
+                r#"{"type":"workspace-write"}"#.into(),
+                "history".into()
+            )
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn conflicting_references_on_disk_and_in_archive_are_rejected_without_selecting_a_copy() {
+    let root = temp_path("duplicate-history");
+    let parent = paginated("p", None, &["one"]);
+    let child = archive_item("c", paginated("c", Some(("p", 2, parent.len())), &[]));
+    let mut other = archive_item("p", paginated("p", None, &["two"]));
+    other.0.relative_path = "archived_sessions/rollout-p.jsonl".to_owned();
+    other.0.status = "archived".to_owned();
+    let archive = session_archive(
+        &root.join("duplicate.zip"),
+        2,
+        vec![child.clone()],
+        vec![archive_item("p", parent.clone()), other.clone()],
+    );
+    let err = prepare_import_candidates_from_archive(&root, &archive)
+        .err()
+        .unwrap();
+    assert!(err.contains("内容冲突"), "{err}");
+    fs::create_dir_all(root.join("sessions")).unwrap();
+    fs::create_dir_all(root.join("archived_sessions")).unwrap();
+    fs::write(root.join("sessions/rollout-p.jsonl"), parent).unwrap();
+    fs::write(root.join(&other.0.relative_path), other.1).unwrap();
+    let archive = session_archive(&root.join("local.zip"), 1, vec![child], vec![]);
+    let err = prepare_import_candidates_from_archive(&root, &archive)
+        .err()
+        .unwrap();
+    assert!(err.contains("多个副本"), "{err}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn archived_thread_path_is_checked_before_and_after_confirmation() {
+    let root = temp_path("late-archive");
+    let db = create_current_state_db(&root);
+    let archive = session_archive(
+        &root.join("active.zip"),
+        2,
+        vec![archive_item("id", paginated("id", None, &[]))],
+        vec![],
+    );
+    let prepared = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    let archived = "archived_sessions/rollout-id.jsonl.zst";
+    db.execute(
+        "INSERT INTO threads(id,rollout_path,archived) VALUES ('id',?1,1)",
+        [archived],
+    )
+    .unwrap();
+    let outcome = apply_import_candidates(&root, &prepared.candidates).unwrap();
+    assert_eq!((outcome.imported, outcome.conflicts.len()), (0, 1));
+    let repeat = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    assert_eq!(repeat.candidates[0].action, ImportAction::Conflict);
+    assert!(!repeat.candidates[0].target_path.exists());
+    assert_eq!(
+        db.query_row("SELECT rollout_path FROM threads WHERE id='id'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .unwrap(),
+        archived
+    );
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn export_rejects_wrong_identity_or_invalid_first_record_without_history() {
+    let root = temp_path("bad-identity");
+    let db = create_current_state_db(&root);
+    let path = write_test_session(
+        &root,
+        Path::new("sessions/rollout-id.jsonl"),
+        "other",
+        "message",
+    );
+    db.execute(
+        "INSERT INTO threads(id,rollout_path) VALUES ('id',?1)",
+        [path.to_string_lossy()],
+    )
+    .unwrap();
+    let relative = "sessions/rollout-id.jsonl".to_owned();
+    let bad = collect_export_bundle(&root, vec![relative.clone()]).unwrap();
+    assert!(
+        bad.sessions.is_empty() && bad.errors[0].contains("payload.id"),
+        "{:?}",
+        bad.errors
+    );
+    for line in ["   \n", "{\"type\":\"event_msg\"}\n"] {
+        fs::write(
+            &path,
+            format!("{line}{}", test_session_content("id", "message")),
+        )
+        .unwrap();
+        let bad = collect_export_bundle(&root, vec![relative.clone()]).unwrap();
+        assert!(bad.entries.is_empty() && bad.errors[0].contains("首行"));
+    }
+    drop(db);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_disappearing_index_and_ambiguous_rollout_are_never_recreated_or_repointed() {
+    let root = temp_path("missing-index");
+    fs::create_dir_all(root.join("sessions")).unwrap();
+    let index = root.join("session_index.jsonl");
+    fs::write(&index, "").unwrap();
+    let _guard = crate::codex_sessions::lock_codex_session_io("测试索引追加").unwrap();
+    assert!(read_existing_session_index(&root, &mut Vec::new())
+        .unwrap()
+        .is_some());
+    fs::rename(&index, root.join("moved-index")).unwrap();
+    let err = append_session_index_entries(
+        &root,
+        &[("id".to_owned(), "name".to_owned(), "now".to_owned())],
+    )
+    .unwrap_err();
+    assert!(err.contains("session_index.jsonl"));
+    assert!(!index.exists());
+    drop(_guard);
+
+    let data = paginated("id", None, &[]);
+    let path = root.join("sessions/rollout-id.jsonl");
+    fs::write(&path, &data).unwrap();
+    fs::write(
+        compressed_rollout_path(&path),
+        zstd::encode_all(data.as_slice(), 0).unwrap(),
+    )
+    .unwrap();
+    let archive = session_archive(
+        &root.join("active.zip"),
+        2,
+        vec![archive_item("id", data)],
+        vec![],
+    );
+    let err = prepare_import_candidates_from_archive(&root, &archive)
+        .err()
+        .unwrap();
+    assert!(err.contains("压缩副本"), "{err}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn duplicate_zip_entries_do_not_replace_a_validated_reference() {
+    let root = temp_path("duplicate-zip");
+    fs::create_dir_all(&root).unwrap();
+    let zip = root.join("ambiguous.zip");
+    let path = "sessions/rollout-thread.jsonl".to_owned();
+    write_zip_store(
+        &zip,
+        &[
+            (path.clone(), paginated("thread", None, &["first"])),
+            (path, paginated("thread", None, &["second"])),
+        ],
+    )
+    .unwrap();
+    assert!(ZipArchiveLite::open(&zip).unwrap_err().contains("重复条目"));
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_moved_rollout_without_a_database_row_blocks_duplicate_import() {
+    let root = temp_path("unindexed-archive");
+    let data = paginated("unindexed", None, &[]);
+    let archive = session_archive(
+        &root.join("moved.zip"),
+        1,
+        vec![archive_item("unindexed", data.clone())],
+        vec![],
+    );
+    let before = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    fs::create_dir_all(root.join("archived_sessions")).unwrap();
+    fs::write(root.join("archived_sessions/rollout-unindexed.jsonl"), data).unwrap();
+    let result = apply_import_candidates(&root, &before.candidates).unwrap();
+    assert_eq!(result.conflicts.len(), 1);
+    assert!(!before.candidates[0].target_path.exists());
+    let after = prepare_import_candidates_from_archive(&root, &archive).unwrap();
+    assert_eq!(after.candidates[0].action, ImportAction::Conflict);
+    fs::remove_dir_all(root).unwrap();
+}
+
 fn import_candidate(
     root: &Path,
     relative: &str,
@@ -2452,6 +3320,7 @@ fn import_candidate(
     ImportCandidate {
         manifest: ManifestSession {
             id: id.to_string(),
+            name: None,
             title: format!("title-{id}"),
             updated_at: Some("2026-07-13T00:00:00Z".to_string()),
             status: "active".to_string(),
@@ -2463,6 +3332,7 @@ fn import_candidate(
         data,
         action,
         index_on_import: true,
+        dependencies: HashSet::new(),
     }
 }
 

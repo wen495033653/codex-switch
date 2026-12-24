@@ -40,16 +40,20 @@ ZIP V1 不支持 Zip64。先用明文大小和压缩文件首帧声明的解码�
 ### 关键设计决策
 
 - 会话导出与导入对 `session_meta.payload.history_base` 分页历史链采用**拍平合并为单个自包含 rollout** 的策略，不再向目标机 `sessions/` / `archived_sessions/` 散落写入历史依赖文件。原因：在 Codex 0.180 隔离实测中，把分叉祖先和轮转分段按原路径写入目标机 `sessions/` 会被 Codex 自动扫描回填为多个独立会话，且跨文件轮转分段与残留 `model_provider_id` 易导致 `thread/resume` 丢弃前序轮次；拍平合并后 `thread/list` 仅保留目标会话且 `thread/resume` 完整恢复全部轮次。
-- 拍平合并沿 `history_base.thread_id` 递归收集（支持轮转分段 `<thread_id>_<segment_id>` 与 `end_byte_offset` 偏移漂移时的 `end_ordinal_exclusive` 回退校验），保留目标会话首行 `session_meta`（移除 `history_base`、`forked_from_id`、`forked_from_ordinal_exclusive`），按每段 `end_ordinal_exclusive` 裁剪并重编连续 `ordinal`，仅把前序段中等于该段会话 ID 的 `payload.thread_id` / `payload.session_id` 改写为目标会话 ID（不改动子代理等其他引用 ID）。代价：同批导出共享同一祖先的多个分支时，各自携带公共前缀，包体积略大，由 ZIP V1 布局预检兜底。
-- 导出仍使用 V2 manifest（`dependencies` 为空）；导入同时兼容已导出的 V2 含 `dependencies` 旧包与 V1 包：先校验包内所有条目与整条 `history_base` 链（任何缺失、截断或序号不一致均在写盘前整包拒绝），随后在内存中将主会话与其依赖链拍平合并后仅落盘主会话文件，重复导入按合并后内容的 SHA-256 识别为跳过。
-- 导入时保留原会话名称：按当前 `state_5.sqlite` 表结构动态写入 `threads.name`（旧库无该列时自动跳过），同时向 `session_index.jsonl` 追加 `{"id","thread_name","updated_at"}`（已存在相同最新名称时不重复追加）；导出目录读取新版 `state_5.sqlite` 时同步读取 `threads.name` 作为 `session_index.jsonl` 缺失时的标题来源。
+- 新导出包使用 V2 manifest，`dependencies` 为空。导入兼容无依赖清单的 V1 和带独立依赖的旧 V2。导入和导出都要求首行是 `session_meta`，检查目录或清单 ID、可识别的文件名 UUID 与 `payload.id`。轮转文件 `<thread_id>_<segment_id>` 由前者标识逻辑线程，后者标识被引用的文件。依赖清单可声明其中任一 ID。相同引用 ID 对应不同内容、同一主线程占多个路径、重复 ZIP 条目、磁盘上同一依赖有多个有效副本时均报错。明文和 Zstandard 后缀识别忽略 ASCII 大小写。
+- 先验包内条目的大小、CRC 和 SHA-256，再沿每个主会话实际引用的 `history_base` 检查缺失和循环。分页根段从 0 开始，有父段的首行序号必须等于父段的 `end_ordinal_exclusive`。逐条检查主会话正文及每段被引用的前缀，拒绝无效 JSON、缺失、跳号和重复的 `ordinal`。没有依赖的 legacy 会话允许没有序号，按原字节传递。
+- **偏移恰好落在另一条完整记录的换行边界时，序号不匹配就拒绝，绝不再按序号回退。** 只有导出源或包内未标记为已拍平的原始段，且字节偏移越界或落在行中，才允许用连续序号定位实际结束字节。旧包从目标机补依赖时要求字节和序号边界同时精确匹配，带拍平标记的本地父段直接拒绝。旧版未带标记且恰好同时满足两项边界的副本无法仅靠这些字段鉴别来源。
+- 每个分叉独立保存验证通过的结束字节。合并只读取该前缀，忽略其后的任何字节。缓存用 `Arc<Vec<u8>>` 共享原始快照，按前缀和目标段大小检查剩余容量后预分配。保留目标首行，移除 `history_base`、`forked_from_id`、`forked_from_ordinal_exclusive`，按历史顺序重新连续编号。仅改写祖先事件中等于本段线程 ID 的 `payload.thread_id` 与 `payload.session_id`，保留子代理引用、轮次和响应 ID。
+- 首行顶层的 `codex_switch_target` 保存目标段合并前的 cwd、模型、推理强度、审批和沙箱配置。写库时历史预览仍取合并正文，配置不受前 240 行祖先事件影响。每个原始段独立跟踪 `session_meta`、`turn_context` 和 `thread_settings_applied`。拍平时在 `token_usage_record` 顶层的 `codex_switch_origin` 保存该响应的原线程、provider、模型和服务档位，已有来源保持原样。统计读取时仅对该响应生效，仍以 `response_id` 去重，不插入影响 Desktop 恢复的设置事件。旧版已拍平文件若没有这些信息，无法从重排后的历史反推。
+- 新 manifest 的可选 `name` 与展示 `title` 分开。数据库目录优先用 `threads.name`，其次用 `session_index.thread_name`。缺少数据库行时也能使用 rollout 自身的命名事件。索引中的普通 `title`、`threads.title`、截断预览和 ID 仅用于展示。没有 `name` 的旧包仍保留标题，不据此创建自定义名称。旧库没有 `name` 列时按实际列写入。
 - `cwd` 和 `runtime_workspace_roots` 保留在原始 JSONL 中，不自动改写为目标机器路径。Codex Switch 没有足够信息判断两个不同 OS 路径是否指向同一项目，且 Git Worktree 未提交文件不属于会话历史包；会话历史可恢复，工作区仍需用户在目标机准备。
 
 ### 导入（`transfer::apply_import_candidates`）
 
-- 分类和确认后的复核都在 I/O 锁内读会话文件，不在用户确认期间持锁。新文件用 `OpenOptions::create_new` 写入，期间出现相同逻辑路径的文件（明文或压缩）记为冲突且不覆盖；“内容相同跳过”的文件按解码后的内容重新计算 SHA-256，变化了记为冲突。
-- 单个文件失败（建目录、创建、写入）收集进 `errors` 继续处理其余文件；写入中途失败会删掉本次创建的半截文件。
-- 最后对“本次写入成功 + 复核通过的相同文件”统一 upsert。upsert 失败时文件保留，`ok=false`，`message` 写明原因；重新导入同一个包会把这些文件识别为“相同跳过”并再次 upsert，从而补写索引。
+- 导入前检查及确认后复核均持会话 I/O 锁，确认对话框期间释放锁。每次持锁检查只枚举一次磁盘会话文件。同一引用已在其他路径，或同一 `threads.id` 已指向不同逻辑路径时判冲突，事务内再次核对。新文件用 `create_new`，已有相同内容的文件按解码后的 SHA-256 复核。明文和压缩副本同时存在时报告歧义。单项失败保留原因并继续，清理本次未写完的文件。
+- 确认框按计划新写入的主会话统计历史依赖，结果中的 `merged_dependencies` 只统计成功新写入的 rollout 实际引用的依赖，按引用 ID 去重。包含从目标机补入的原始段，排除未引用条目、跳过、冲突及写入失败的会话。
+- 首次导入写入原生名称。`SkipSame` 保留已有非空名称、标题及其他字段和关系，仅补缺失行、空名称、空标题或缺失的名称索引。补写优先使用目标机已有的原生名称。索引中无效 UTF-8 和 JSON 的行号进入 `report.warnings` 和日志。索引读取失败时保留 rollout，报告错误并停止这批元数据写入。摘要解析失败只跳过对应条目并报告路径。
+- SQLite 事务成功后才向**已存在**的 `session_index.jsonl` 追加名称。数据库不存在时不创建，仍可更新已有名称索引。索引文件缺失时提示并跳过，不新建。数据库失败时不追加，追加失败时保留已提交的数据库改动并报告错误。两者均可重导同一包补齐缺失项。数据库备份不包含 JSONL 追加内容。
 - 备份改用 `VACUUM INTO`（`state_db::backup_state_database_file`），位置从 Codex home 下的 `state_5.sqlite.bak.context-manager-*` 改为数据目录 `session-manager/backups/import/`。
 
 ### 预览（`preview.rs`）

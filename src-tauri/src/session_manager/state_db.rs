@@ -1,9 +1,11 @@
 use super::{
     backup::reserve_reason_backup_file,
+    codex_home::{conversation_path_key, logical_rollout_path},
     model::{ManifestSession, SessionSummary, StatusMove, ThreadMetadata},
+    util::non_empty,
 };
 use crate::{paths::codex_state_db_path_for_root, time_util::parse_rfc3339_seconds};
-use rusqlite::{params, params_from_iter, Connection, OpenFlags};
+use rusqlite::{params, params_from_iter, Connection, OpenFlags, OptionalExtension};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -68,6 +70,8 @@ const THREAD_METADATA_UPDATE_COLUMNS: &[&str] = &[
     "cwd",
     "title",
     "name",
+    "sandbox_policy",
+    "approval_mode",
     "archived",
     "archived_at",
     "cli_version",
@@ -265,25 +269,21 @@ pub(super) fn thread_metadata_from_manifest(
             .model_provider
             .clone()
             .unwrap_or_else(|| "openai".to_string()),
-        cwd: summary.cwd.clone().unwrap_or_default(),
+        cwd: summary.runtime.cwd.clone().unwrap_or_default(),
         title: if session.title.trim().is_empty() {
             "未命名会话".to_string()
         } else {
             session.title.clone()
         },
-        name: {
-            let trimmed = session.title.trim();
-            if trimmed.is_empty() || trimmed == "未命名会话" {
-                None
-            } else {
-                Some(trimmed.to_string())
-            }
-        },
+        name: session.name.clone().and_then(non_empty),
+        repair_only: false,
         sandbox_policy: summary
+            .runtime
             .sandbox_policy
             .clone()
             .unwrap_or_else(|| "{\"type\":\"workspace-write\"}".to_string()),
         approval_mode: summary
+            .runtime
             .approval_mode
             .clone()
             .unwrap_or_else(|| "on-request".to_string()),
@@ -298,8 +298,8 @@ pub(super) fn thread_metadata_from_manifest(
         first_user_message: summary.first_user_message.clone().unwrap_or_default(),
         agent_nickname: summary.agent_nickname.clone(),
         agent_role: summary.agent_role.clone(),
-        model: summary.model.clone(),
-        reasoning_effort: summary.reasoning_effort.clone(),
+        model: summary.runtime.model.clone(),
+        reasoning_effort: summary.runtime.reasoning_effort.clone(),
         agent_path: summary.agent_path.clone(),
         thread_source: summary.thread_source.clone(),
         preview: summary.preview.clone().unwrap_or_default(),
@@ -310,6 +310,65 @@ pub(super) fn thread_metadata_from_manifest(
         parent_thread_id: summary.parent_thread_id.clone(),
         dynamic_tools: summary.dynamic_tools.clone(),
     }
+}
+
+pub(super) struct ExistingThread {
+    path: PathBuf,
+    pub(super) name: Option<String>,
+}
+
+impl ExistingThread {
+    pub(super) fn path_conflict(&self, target: &Path) -> Option<String> {
+        (conversation_path_key(&logical_rollout_path(&self.path))
+            != conversation_path_key(&logical_rollout_path(target)))
+        .then(|| format!("同 ID 会话已指向其他路径: {}", self.path.display()))
+    }
+}
+
+fn existing_thread(
+    root: &Path,
+    connection: &Connection,
+    id: &str,
+    has_name: bool,
+) -> Result<Option<ExistingThread>, String> {
+    let sql = if has_name {
+        "SELECT rollout_path, name FROM threads WHERE id = ?1"
+    } else {
+        "SELECT rollout_path, NULL FROM threads WHERE id = ?1"
+    };
+    connection
+        .prepare_cached(sql)
+        .and_then(|mut stmt| {
+            stmt.query_row([id], |row| {
+                let path: String = row.get(0)?;
+                Ok(ExistingThread {
+                    path: root.join(path),
+                    name: row.get::<_, Option<String>>(1)?.and_then(non_empty),
+                })
+            })
+            .optional()
+        })
+        .map_err(|err| format!("查询已有会话 {id} 失败: {err}"))
+}
+
+pub(super) fn read_import_threads<'a>(
+    root: &Path,
+    ids: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, ExistingThread>, String> {
+    let path = codex_state_db_path_for_root(root)?;
+    let mut threads = HashMap::new();
+    if !path.exists() {
+        return Ok(threads);
+    }
+    let connection = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(|err| format!("打开 Codex state 数据库失败 {}: {err}", path.display()))?;
+    let has_name = state_threads_schema(&connection)?.is_some_and(|s| s.contains_key("name"));
+    for id in ids {
+        if let Some(row) = existing_thread(root, &connection, id, has_name)? {
+            threads.insert(id.to_owned(), row);
+        }
+    }
+    Ok(threads)
 }
 
 pub(super) fn upsert_state_threads(root: &Path, items: &[ThreadMetadata]) -> Result<usize, String> {
@@ -361,7 +420,10 @@ fn write_state_threads(
             "DO UPDATE SET {}",
             update_columns
                 .iter()
-                .map(|column| format!("{column} = excluded.{column}"))
+                .map(|column| match *column {
+                    "name" => "name = COALESCE(excluded.name, threads.name)".to_owned(),
+                    _ => format!("{column} = excluded.{column}"),
+                })
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -395,6 +457,40 @@ fn write_state_threads(
         .map_err(|err| format!("开始 Codex state 索引事务失败: {err}"))?;
     let mut updated = 0usize;
     for item in items {
+        if !insert_only {
+            if let Some(existing) = existing_thread(
+                root,
+                &transaction,
+                &item.id,
+                insert_columns.contains(&"name"),
+            )? {
+                if let Some(conflict) = existing.path_conflict(&item.rollout_path) {
+                    return Err(format!("{}: {conflict}", item.id));
+                }
+                if item.repair_only {
+                    let mut repaired = false;
+                    for column in ["name", "title"] {
+                        if !insert_columns.contains(&column)
+                            || (column == "name" && item.name.is_none())
+                        {
+                            continue;
+                        }
+                        let sql = format!("UPDATE threads SET {column} = ?1 WHERE id = ?2 AND TRIM(COALESCE({column}, '')) = ''");
+                        repaired |= transaction
+                            .execute(
+                                &sql,
+                                params![thread_metadata_sql_value(item, column), item.id],
+                            )
+                            .map_err(|err| {
+                                format!("补写会话 {} 的 {column} 失败: {err}", item.id)
+                            })?
+                            > 0;
+                    }
+                    updated += usize::from(repaired);
+                    continue;
+                }
+            }
+        }
         let values = insert_columns
             .iter()
             .map(|column| thread_metadata_sql_value(item, column))

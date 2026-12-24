@@ -1,6 +1,6 @@
 use super::{
     backup::reason_backup_path,
-    util::{dedupe_strings, first_non_empty, non_empty},
+    util::{dedupe_strings, non_empty},
 };
 use crate::{
     app_log::log_event, codex_sessions::remove_thread_ids_from_global_state,
@@ -18,6 +18,7 @@ use std::{
 #[derive(Debug, Clone)]
 pub(super) struct SessionIndexEntry {
     pub(super) thread_name: Option<String>,
+    pub(super) title: Option<String>,
     pub(super) updated_at: Option<String>,
 }
 
@@ -70,8 +71,13 @@ pub(super) fn session_index_entry<'a>(
         .find_map(|variant| index.get(&variant))
 }
 
-pub(super) fn session_index_title(index: &SessionIndex, session_id: &str) -> Option<String> {
+pub(super) fn session_index_name(index: &SessionIndex, session_id: &str) -> Option<String> {
     session_index_entry(index, session_id).and_then(|entry| entry.thread_name.clone())
+}
+
+pub(super) fn session_index_title(index: &SessionIndex, session_id: &str) -> Option<String> {
+    let entry = session_index_entry(index, session_id)?;
+    entry.thread_name.clone().or_else(|| entry.title.clone())
 }
 
 pub(super) fn validate_codex_root(root: &Path) -> Result<(), String> {
@@ -113,7 +119,8 @@ pub(super) fn validate_session_file_path(root: &Path, path: &Path) -> Result<(),
 }
 
 pub(super) fn is_compressed_rollout(path: &Path) -> bool {
-    path.extension().is_some_and(|extension| extension == "zst")
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zst"))
         && path
             .file_stem()
             .is_some_and(|stem| is_jsonl_file(Path::new(stem)))
@@ -128,7 +135,9 @@ pub(super) fn logical_rollout_path(path: &Path) -> Cow<'_, Path> {
 }
 
 pub(super) fn compressed_rollout_path(logical: &Path) -> PathBuf {
-    logical.with_extension("jsonl.zst")
+    let mut name = logical.as_os_str().to_owned();
+    name.push(".zst");
+    PathBuf::from(name)
 }
 
 /// Codex keeps a logical `.jsonl` path in the catalog after compressing the rollout.
@@ -137,7 +146,11 @@ pub(super) fn resolve_rollout_file(path: &Path) -> io::Result<(PathBuf, fs::Meta
     let (path, metadata) = match logical.metadata() {
         Ok(metadata) => (logical.into_owned(), metadata),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let compressed = compressed_rollout_path(&logical);
+            let compressed = if is_compressed_rollout(path) {
+                path.to_owned()
+            } else {
+                compressed_rollout_path(&logical)
+            };
             let metadata = compressed.metadata()?;
             (compressed, metadata)
         }
@@ -153,18 +166,41 @@ pub(super) fn resolve_rollout_file(path: &Path) -> io::Result<(PathBuf, fs::Meta
 }
 
 pub(super) fn read_session_index(root: &Path, warnings: &mut Vec<String>) -> SessionIndex {
+    match read_existing_session_index(root, warnings) {
+        Ok(Some(index)) => index,
+        Ok(None) => {
+            warnings.push(
+                "session_index.jsonl 不存在，已使用其他会话元数据推断标题和更新时间".to_string(),
+            );
+            SessionIndex::new()
+        }
+        Err(err) => {
+            warnings.push(err);
+            SessionIndex::new()
+        }
+    }
+}
+
+/// An absent index is normal on a fresh profile. A failed read must never be treated as
+/// an empty index when deciding whether a local name is missing.
+pub(super) fn read_existing_session_index(
+    root: &Path,
+    warnings: &mut Vec<String>,
+) -> Result<Option<SessionIndex>, String> {
     let path = root.join("session_index.jsonl");
     let mut map = HashMap::new();
-    if !path.exists() {
-        warnings
-            .push("session_index.jsonl 不存在，已使用其他会话元数据推断标题和更新时间".to_string());
-        return map;
-    }
     let file = match fs::File::open(&path) {
         Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
-            warnings.push(format!("读取 session_index.jsonl 失败: {err}"));
-            return map;
+            log_event(
+                "session_manager_session_index_read_error",
+                json!({"path": path, "error": err.to_string()}),
+            );
+            return Err(format!(
+                "读取 session_index.jsonl 失败 {}: {err}",
+                path.display()
+            ));
         }
     };
     // Read raw lines: `lines()` turns one non-UTF-8 line into an I/O error, which used to end the
@@ -194,27 +230,28 @@ pub(super) fn read_session_index(root: &Path, warnings: &mut Vec<String>) -> Ses
                 continue;
             }
         };
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
+        if line.trim().is_empty() {
             continue;
+        }
+        let value = match serde_json::from_str::<Value>(line) {
+            Ok(value) => value,
+            Err(err) => {
+                skipped_lines.push(format!("第 {line_number} 行 JSON 无效（{err}）"));
+                continue;
+            }
         };
         let id = raw_string_field(&value, "id");
         if id.is_empty() {
             continue;
         }
-        let thread_name = first_non_empty(&[
-            raw_string_field(&value, "thread_name"),
-            raw_string_field(&value, "title"),
-        ]);
-        let updated_at = non_empty(raw_string_field(&value, "updated_at"));
-        let previous = session_index_entry(&map, &id).cloned();
+        let previous = session_index_entry(&map, &id);
         let entry = SessionIndexEntry {
-            thread_name: thread_name.or_else(|| {
-                previous
-                    .as_ref()
-                    .and_then(|entry| entry.thread_name.clone())
-            }),
-            updated_at: updated_at
-                .or_else(|| previous.as_ref().and_then(|entry| entry.updated_at.clone())),
+            thread_name: non_empty(raw_string_field(&value, "thread_name"))
+                .or_else(|| previous.and_then(|entry| entry.thread_name.clone())),
+            title: non_empty(raw_string_field(&value, "title"))
+                .or_else(|| previous.and_then(|entry| entry.title.clone())),
+            updated_at: non_empty(raw_string_field(&value, "updated_at"))
+                .or_else(|| previous.and_then(|entry| entry.updated_at.clone())),
         };
         for variant in session_id_variants(&id) {
             map.insert(variant, entry.clone());
@@ -228,9 +265,6 @@ pub(super) fn read_session_index(root: &Path, warnings: &mut Vec<String>) -> Ses
                 skipped_lines.join("；")
             ));
         }
-        if let Some(err) = &read_error {
-            warnings.push(err.clone());
-        }
         log_event(
             "session_manager_session_index_read_error",
             json!({
@@ -242,36 +276,21 @@ pub(super) fn read_session_index(root: &Path, warnings: &mut Vec<String>) -> Ses
             }),
         );
     }
-    map
+    if let Some(err) = read_error {
+        return Err(format!("{}: {err}", path.display()));
+    }
+    Ok(Some(map))
 }
 
 pub(super) fn append_session_index_entries(
     root: &Path,
     entries: &[(String, String, String)],
-) -> Result<usize, String> {
+) -> Result<(), String> {
     if entries.is_empty() {
-        return Ok(0);
+        return Ok(());
     }
-    let mut warnings = Vec::new();
-    let existing = read_session_index(root, &mut warnings);
-    let mut to_append = Vec::new();
-    for (id, thread_name, updated_at) in entries {
-        let trimmed_name = thread_name.trim();
-        if id.trim().is_empty() || trimmed_name.is_empty() || trimmed_name == "未命名会话" {
-            continue;
-        }
-        if session_index_title(&existing, id).as_deref() == Some(trimmed_name) {
-            continue;
-        }
-        to_append.push((id.trim(), trimmed_name, updated_at.as_str()));
-    }
-    if to_append.is_empty() {
-        return Ok(0);
-    }
-
     let path = root.join("session_index.jsonl");
     let mut file = fs::OpenOptions::new()
-        .create(true)
         .read(true)
         .append(true)
         .open(&path)
@@ -306,7 +325,7 @@ pub(super) fn append_session_index_entries(
     if needs_leading_newline {
         buffer.push(b'\n');
     }
-    for (id, thread_name, updated_at) in &to_append {
+    for (id, thread_name, updated_at) in entries {
         let line = json!({
             "id": id,
             "thread_name": thread_name,
@@ -316,9 +335,14 @@ pub(super) fn append_session_index_entries(
             .map_err(|err| format!("序列化 session_index.jsonl 条目失败: {err}"))?;
         buffer.push(b'\n');
     }
-    file.write_all(&buffer)
-        .map_err(|err| format!("写入 session_index.jsonl 失败 {}: {err}", path.display()))?;
-    Ok(to_append.len())
+    file.write_all(&buffer).map_err(|err| {
+        format!(
+            "追加 session_index.jsonl 失败 {}（起始偏移 {len}，计划写入 {} 字节）: {err}",
+            path.display(),
+            buffer.len()
+        )
+    })?;
+    Ok(())
 }
 
 pub(super) fn collect_conversation_files(
@@ -469,7 +493,7 @@ pub(super) fn ensure_session_relative_path(path: &Path) -> Result<(), String> {
             path.display()
         ));
     }
-    if path.extension().and_then(|value| value.to_str()) != Some("jsonl") {
+    if !is_jsonl_file(path) {
         return Err(format!("会话文件必须是 .jsonl: {}", path.display()));
     }
     Ok(())
@@ -496,7 +520,7 @@ pub(super) fn normalize_status(status: &str) -> Result<String, String> {
     }
 }
 
-fn is_jsonl_file(path: &Path) -> bool {
+pub(super) fn is_jsonl_file(path: &Path) -> bool {
     path.extension()
         .and_then(|value| value.to_str())
         .is_some_and(|extension| extension.eq_ignore_ascii_case("jsonl"))
@@ -532,8 +556,9 @@ pub(super) fn reassigned_relative_path(
         .ok_or_else(|| format!("会话文件名无效: {}", relative.display()))?;
     let new_file_name = if !old_id.is_empty() && file_name.contains(old_id) {
         file_name.replace(old_id, new_id)
-    } else if let Some(stem) = file_name.strip_suffix(".jsonl") {
-        format!("{stem}-{new_id}.jsonl")
+    } else if is_jsonl_file(relative) {
+        let (stem, extension) = file_name.rsplit_once('.').unwrap();
+        format!("{stem}-{new_id}.{extension}")
     } else {
         format!("{file_name}-{new_id}")
     };

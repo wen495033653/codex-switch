@@ -94,7 +94,10 @@ pub(super) fn read_new_records(
     previous: Option<&RolloutCursor>,
 ) -> io::Result<RolloutRead> {
     let mut file = fs::File::open(path)?;
-    if path.extension().is_some_and(|extension| extension == "zst") {
+    if path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zst"))
+    {
         let decoder = zstd::stream::read::Decoder::new(file)?;
         return read_record_lines(BufReader::new(decoder), RolloutCursor::default(), false);
     }
@@ -238,7 +241,24 @@ fn parse_record(
     first_output_ms: Option<i64>,
 ) -> Result<RolloutRecord, String> {
     let response_id = required_string(payload, "response_id")?;
-    let thread_id = required_string(payload, "thread_id")?;
+    // A flattened fork keeps the native payload addressed to the resumed thread. Its
+    // original usage context belongs to this response only, never to subsequent turns.
+    let (thread_id, provider, model, service_tier) =
+        if let Some(origin) = value.get("codex_switch_origin") {
+            (
+                required_string(origin, "thread_id")?,
+                string_field(origin, "provider"),
+                string_field(origin, "model"),
+                string_field(origin, "service_tier"),
+            )
+        } else {
+            (
+                required_string(payload, "thread_id")?,
+                cursor.provider.clone(),
+                cursor.model.clone(),
+                cursor.service_tier.clone(),
+            )
+        };
     let timestamp = raw_string_field(value, "timestamp");
     let invalid_time = || format!("token_usage_record 时间无效: {timestamp:?}");
     let timestamp_seconds = parse_rfc3339_seconds(&timestamp).ok_or_else(invalid_time)?;
@@ -258,9 +278,9 @@ fn parse_record(
             request_started_ms.is_some_and(|request| request <= *started)
                 && *started <= completed_ms
         }),
-        provider: cursor.provider.clone(),
-        model: cursor.model.clone(),
-        service_tier: cursor.service_tier.clone(),
+        provider,
+        model,
+        service_tier,
         usage: TokenUsage {
             input_tokens: usage_field(usage, "input_tokens")?,
             cached_input_tokens: usage_field(usage, "cached_input_tokens")?,

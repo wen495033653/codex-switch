@@ -165,6 +165,62 @@ fn assert_cost(cost: &EstimatedCost, expected_usd: f64, label: &str) {
 }
 
 #[test]
+fn flattened_fork_and_original_bill_the_same_owner_once_in_either_order() {
+    // The producer test compares the actual archive import against these exact events.
+    let fork = include_str!("../session_manager/fixtures/flattened-usage.jsonl");
+    let original = [
+        session_meta_line("2026-06-15T01:00:00Z", "parent", "openai"),
+        turn_context_line("2026-06-15T01:00:01Z", "turn-parent", "gpt-6.2-sol"),
+        record_line(
+            "2026-06-15T01:00:02Z",
+            "response-parent",
+            "parent",
+            300_000,
+            0,
+            0,
+        ),
+    ];
+    for fork_first in [false, true] {
+        let root = temp_root("fork-billing");
+        let db = root.join("usage.sqlite");
+        let home = root.join("codex");
+        attribute(
+            &db,
+            OWNER_TYPE_SUBSCRIPTION,
+            "sub-a",
+            PROVIDER_SUBSCRIPTION,
+            T0,
+        );
+        attribute(&db, OWNER_TYPE_API_PROFILE, "api-b", PROVIDER_API, T0);
+        for is_fork in [fork_first, !fork_first] {
+            if is_fork {
+                fs::create_dir_all(home.join("sessions")).unwrap();
+                fs::write(home.join("sessions/rollout-child.JSONL"), fork).unwrap();
+            } else {
+                write_rollout(&home, "parent", &original);
+            }
+            let totals = stats(&db, &home, "2026-06-15T02:00:00Z");
+            assert_eq!(
+                total_tokens(&totals, "subscriptions", "sub-a", "all"),
+                300_000
+            );
+        }
+        assert_eq!(record_count(&db), 2);
+        let connection = Connection::open(&db).unwrap();
+        for (id, owner, price) in [("parent", "sub-a", 0.60), ("child", "api-b", 1.20)] {
+            let (thread, account, cost): (String,String,f64) = connection.query_row(
+                "SELECT thread_id,owner_id,estimated_cost_usd FROM usage_records WHERE response_id=?1",
+                [format!("response-{id}")], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?))).unwrap();
+            assert_eq!(thread, id);
+            assert_eq!(account, owner);
+            assert_close(cost, price);
+        }
+        drop(connection);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn records_carry_the_settings_in_effect_and_leave_an_unfinished_line() {
     let root = temp_root("reader");
     let codex_home = root.join("codex");

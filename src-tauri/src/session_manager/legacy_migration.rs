@@ -457,6 +457,10 @@ fn collect_thread_metadata_for_migration(
                 continue;
             }
         };
+        if let Some(error) = &summary.parse_error {
+            errors.push(format!("迁移会话摘要无效 {}: {error}", path.display()));
+            continue;
+        }
         let Some(id) = summary
             .id
             .clone()
@@ -473,9 +477,12 @@ fn collect_thread_metadata_for_migration(
             continue;
         }
         let index_entry = session_index_entry(&index, &id);
-        let title = index_entry
+        let name = index_entry
             .and_then(|entry| entry.thread_name.clone())
-            .or_else(|| summary.title.clone())
+            .or_else(|| summary.title.clone());
+        let title = name
+            .clone()
+            .or_else(|| index_entry.and_then(|entry| entry.title.clone()))
             .or_else(|| summary.first_user_message.clone())
             .map(|value| truncate_text(&value, 80))
             .unwrap_or_else(|| "未命名会话".to_string());
@@ -485,6 +492,7 @@ fn collect_thread_metadata_for_migration(
             .unwrap_or_else(|_| path.to_string_lossy().to_string());
         let session = ManifestSession {
             id,
+            name,
             title,
             updated_at: index_entry
                 .and_then(|entry| entry.updated_at.clone())
@@ -541,4 +549,42 @@ fn write_codex_desktop_migration_marker(path: &Path, report: &Value) -> Result<(
     content.push('\n');
     write_file_atomically(path, content.as_bytes())
         .map_err(|err| format!("保存 Codex 数据迁移标记失败: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session_manager::backup::unique_backup_id;
+
+    #[test]
+    fn migration_keeps_native_names_separate_from_message_titles() {
+        let root = std::env::temp_dir().join(unique_backup_id("migration-names"));
+        let _guard = lock_codex_session_io("测试迁移会话名称").unwrap();
+        fs::create_dir_all(root.join("sessions")).unwrap();
+        let name = "原始名称".repeat(30);
+        fs::write(
+            root.join("session_index.jsonl"),
+            json!({"id":"named","thread_name":name}).to_string(),
+        )
+        .unwrap();
+        for id in ["named", "unnamed"] {
+            let meta = json!({"type":"session_meta","payload":{"id":id}});
+            let message = json!({"type":"event_msg","payload":{"type":"user_message","message":"first message"}});
+            fs::write(
+                root.join(format!("sessions/rollout-{id}.jsonl")),
+                format!("{meta}\n{message}\n"),
+            )
+            .unwrap();
+        }
+        let (items, errors, _, _) = collect_thread_metadata_for_migration(&root, &HashSet::new());
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            items.iter().find(|item| item.id == "named").unwrap().name,
+            Some(name)
+        );
+        let unnamed = items.iter().find(|item| item.id == "unnamed").unwrap();
+        assert_eq!(unnamed.title, "first message");
+        assert_eq!(unnamed.name, None);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

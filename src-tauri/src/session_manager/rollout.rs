@@ -1,6 +1,6 @@
 use super::{
     codex_home::is_compressed_rollout,
-    model::{ConversationMessage, SessionSummary, ThreadDynamicToolMetadata},
+    model::{ConversationMessage, SessionRuntime, SessionSummary, ThreadDynamicToolMetadata},
     util::{backup_stamp, first_non_empty, hex_bytes, non_empty, truncate_text},
 };
 use crate::{json_util::raw_string_field, time_util::parse_rfc3339_seconds};
@@ -21,6 +21,52 @@ pub(super) fn conversation_title_from_summary(summary: &SessionSummary) -> Strin
         .or_else(|| summary.first_user_message.clone())
         .map(|value| truncate_text(&value, 80))
         .unwrap_or_else(|| "未命名会话".to_string())
+}
+
+/// Keep the target's own settings separate from the first events in its inherited history.
+pub(super) fn observe_runtime(runtime: &mut SessionRuntime, event: &Value) {
+    let Some(payload) = event.get("payload") else {
+        return;
+    };
+    let settings = match event.get("type").and_then(Value::as_str) {
+        Some("event_msg") => match payload.get("type").and_then(Value::as_str) {
+            Some("task_started") => payload,
+            Some("thread_settings_applied") => &payload["thread_settings"],
+            _ => return,
+        },
+        Some("session_meta" | "turn_context") => payload,
+        _ => return,
+    };
+    set_first(
+        &mut runtime.cwd,
+        non_empty(raw_string_field(settings, "cwd")),
+    );
+    set_first(
+        &mut runtime.model,
+        non_empty(raw_string_field(settings, "model")),
+    );
+    set_first(
+        &mut runtime.reasoning_effort,
+        first_non_empty(&[
+            raw_string_field(settings, "effort"),
+            raw_string_field(settings, "reasoning_effort"),
+        ]),
+    );
+    set_first(
+        &mut runtime.approval_mode,
+        first_non_empty(&[
+            raw_string_field(settings, "approval_policy"),
+            raw_string_field(settings, "approval_mode"),
+        ]),
+    );
+    if runtime.sandbox_policy.is_none() {
+        if let Some(policy) = settings
+            .get("sandbox_policy")
+            .filter(|policy| !policy.is_null())
+        {
+            runtime.sandbox_policy = Some(policy.to_string());
+        }
+    }
 }
 
 pub(super) fn parse_session_file_for_list(path: &Path) -> Result<SessionSummary, String> {
@@ -53,6 +99,7 @@ fn parse_session_file_with_limit(
         open_rollout(path).map_err(|err| format!("读取会话文件失败 {}: {err}", path.display()))?;
     let mut summary = SessionSummary::default();
     let mut valid_lines = 0usize;
+    let mut flattened = false;
     let mut event_messages = Vec::new();
     let mut fallback_messages = Vec::new();
     let mut bytes = Vec::new();
@@ -86,12 +133,18 @@ fn parse_session_file_with_limit(
         let event_type = raw_string_field(&value, "type");
         let payload = value.get("payload").unwrap_or(&Value::Null);
 
+        if valid_lines == 1 {
+            if let Some(runtime) = value.get("codex_switch_target") {
+                summary.runtime = serde_json::from_value(runtime.clone())
+                    .map_err(|err| format!("目标运行配置无效 {}: {err}", path.display()))?;
+                flattened = true;
+            }
+        }
+        if !flattened {
+            observe_runtime(&mut summary.runtime, &value);
+        }
         if event_type == "session_meta" {
             set_first(&mut summary.id, non_empty(raw_string_field(payload, "id")));
-            set_first(
-                &mut summary.cwd,
-                non_empty(raw_string_field(payload, "cwd")),
-            );
             set_first(&mut summary.source, session_source(payload));
             set_first(
                 &mut summary.thread_source,
@@ -131,39 +184,9 @@ fn parse_session_file_with_limit(
             continue;
         }
 
-        if event_type == "turn_context" {
-            set_first(
-                &mut summary.cwd,
-                non_empty(raw_string_field(payload, "cwd")),
-            );
-            continue;
-        }
-
         let payload_type = raw_string_field(payload, "type");
         if event_type == "event_msg" {
-            if payload_type == "task_started" {
-                set_first(
-                    &mut summary.cwd,
-                    non_empty(raw_string_field(payload, "cwd")),
-                );
-                set_first(
-                    &mut summary.model,
-                    non_empty(raw_string_field(payload, "model")),
-                );
-                set_first(
-                    &mut summary.reasoning_effort,
-                    non_empty(raw_string_field(payload, "effort")),
-                );
-                set_first(
-                    &mut summary.approval_mode,
-                    non_empty(raw_string_field(payload, "approval_policy")),
-                );
-                if summary.sandbox_policy.is_none() {
-                    if let Some(policy) = payload.get("sandbox_policy") {
-                        summary.sandbox_policy = serde_json::to_string(policy).ok();
-                    }
-                }
-            } else if payload_type == "thread_name_updated" {
+            if payload_type == "thread_name_updated" && !flattened {
                 set_first(
                     &mut summary.title,
                     first_non_empty(&[

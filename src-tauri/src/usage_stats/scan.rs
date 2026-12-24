@@ -362,7 +362,9 @@ fn is_rollout_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|value| value.to_str())
         .is_some_and(|name| {
-            name.starts_with("rollout-")
-                && (name.ends_with(".jsonl") || name.ends_with(".jsonl.zst"))
+            name.starts_with("rollout-") && {
+                let suffix = name.to_ascii_lowercase();
+                suffix.ends_with(".jsonl") || suffix.ends_with(".jsonl.zst")
+            }
         })
 }

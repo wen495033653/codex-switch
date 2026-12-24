@@ -137,6 +137,9 @@ impl ZipArchiveLite {
                 let relative = normalize_relative_path(&name)?;
                 ensure_session_relative_path(&relative)?;
             }
+            if entries.contains_key(&name) {
+                return Err(format!("zip 中存在重复条目: {name}"));
+            }
             entries.insert(
                 name,
                 ZipReadEntry {

@@ -2,8 +2,8 @@ use super::{
     codex_home::{
         conversation_path_key, ensure_session_relative_path, extract_uuid_like,
         is_compressed_rollout, logical_rollout_path, normalize_relative_path, path_to_slash,
-        relative_path_under_root, resolve_codex_root, resolve_rollout_file, session_index_title,
-        validate_codex_root, validate_session_file_path, SessionIndex,
+        relative_path_under_root, resolve_codex_root, resolve_rollout_file, session_index_name,
+        session_index_title, validate_codex_root, validate_session_file_path, SessionIndex,
     },
     model::{ConversationItem, SessionSummary},
     rollout::parse_session_file_for_list,
@@ -120,9 +120,9 @@ pub(super) fn conversations_from_desktop_threads(
         seen_ids.insert(id.clone());
 
         let preview = non_empty(thread.preview);
-        let title = thread
-            .name
-            .and_then(non_empty)
+        let name = thread.name.and_then(non_empty);
+        let title = name
+            .clone()
             .or_else(|| preview.clone().map(|value| truncate_text(&value, 48)))
             .unwrap_or_else(|| id.clone());
         let updated_at = thread
@@ -133,6 +133,7 @@ pub(super) fn conversations_from_desktop_threads(
 
         conversations.push(ConversationItem {
             id,
+            name,
             title,
             updated_at,
             status: if thread.archived {
@@ -175,14 +176,15 @@ pub(super) fn conversation_from_path(
         .clone()
         .or_else(|| extract_uuid_like(&relative_path))
         .unwrap_or_else(|| relative_path.clone());
-    let title = session_index_title(session_index, &id)
+    let name = session_index_name(session_index, &id).or_else(|| summary.title.clone());
+    let title = name
+        .clone()
+        .or_else(|| session_index_title(session_index, &id))
         .or_else(|| {
-            summary.title.clone().or_else(|| {
-                summary
-                    .first_user_message
-                    .clone()
-                    .map(|text| truncate_text(&text, 48))
-            })
+            summary
+                .first_user_message
+                .as_ref()
+                .map(|text| truncate_text(text, 48))
         })
         .unwrap_or_else(|| "未命名会话".to_string());
     let updated_at = summary
@@ -191,13 +193,14 @@ pub(super) fn conversation_from_path(
         .or_else(|| system_time_to_rfc3339(metadata.modified().ok()));
     Ok(ConversationItem {
         id,
+        name,
         title,
         updated_at,
         status: status.to_string(),
         source_path: path.to_string_lossy().to_string(),
         relative_path,
         size_bytes: metadata.len(),
-        cwd: summary.cwd,
+        cwd: summary.runtime.cwd,
         preview: summary.preview,
         sha256: None,
         parse_error: summary.parse_error,
@@ -328,12 +331,15 @@ fn conversation_item_from_state_row(
     session_index: &SessionIndex,
 ) -> ConversationItem {
     let preview = non_empty(row.preview);
+    let name = non_empty(row.name).or_else(|| session_index_name(session_index, &row.id));
     ConversationItem {
-        title: session_index_title(session_index, &row.id)
-            .or_else(|| non_empty(row.name))
+        title: name
+            .clone()
+            .or_else(|| session_index_title(session_index, &row.id))
             .or_else(|| non_empty(row.title))
             .or_else(|| preview.clone().map(|value| truncate_text(&value, 48)))
             .unwrap_or_else(|| row.id.clone()),
+        name,
         id: row.id,
         updated_at: timestamp_millis_to_rfc3339(row.updated_at_ms)
             .or_else(|| system_time_to_rfc3339(metadata.modified().ok())),

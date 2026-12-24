@@ -4,6 +4,8 @@ use std::path::PathBuf;
 #[derive(Debug, Clone, Serialize)]
 pub(super) struct ConversationItem {
     pub(super) id: String,
+    #[serde(skip)]
+    pub(super) name: Option<String>,
     pub(super) title: String,
     pub(super) updated_at: Option<String>,
     pub(super) status: String,
@@ -25,26 +27,31 @@ pub(super) struct ConversationMessage {
     pub(super) offset: Option<u64>,
 }
 
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub(super) struct SessionRuntime {
+    pub(super) cwd: Option<String>,
+    pub(super) model: Option<String>,
+    pub(super) reasoning_effort: Option<String>,
+    pub(super) approval_mode: Option<String>,
+    pub(super) sandbox_policy: Option<String>,
+}
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct SessionSummary {
+    pub(super) runtime: SessionRuntime,
     pub(super) id: Option<String>,
     pub(super) title: Option<String>,
     pub(super) created_at: Option<String>,
     pub(super) updated_at: Option<String>,
-    pub(super) cwd: Option<String>,
     pub(super) source: Option<String>,
     pub(super) thread_source: Option<String>,
     pub(super) model_provider: Option<String>,
-    pub(super) sandbox_policy: Option<String>,
-    pub(super) approval_mode: Option<String>,
     pub(super) cli_version: Option<String>,
     pub(super) agent_nickname: Option<String>,
     pub(super) agent_role: Option<String>,
     pub(super) agent_path: Option<String>,
     pub(super) history_mode: Option<String>,
     pub(super) parent_thread_id: Option<String>,
-    pub(super) model: Option<String>,
-    pub(super) reasoning_effort: Option<String>,
     pub(super) first_user_message: Option<String>,
     pub(super) preview: Option<String>,
     pub(super) dynamic_tools: Vec<ThreadDynamicToolMetadata>,
@@ -55,6 +62,8 @@ pub(super) struct SessionSummary {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct ManifestSession {
     pub(super) id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) name: Option<String>,
     pub(super) title: String,
     pub(super) updated_at: Option<String>,
     pub(super) status: String,
@@ -65,6 +74,7 @@ pub(super) struct ManifestSession {
 
 #[derive(Debug, Clone)]
 pub(super) struct ThreadMetadata {
+    pub(super) repair_only: bool,
     pub(super) id: String,
     pub(super) rollout_path: PathBuf,
     pub(super) created_at: i64,
