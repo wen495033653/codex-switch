@@ -38,7 +38,7 @@ export default function CodexPage({
 }) {
     const { t } = useI18n();
     const modelInstructionsEnabled = settingsDraft.codex_model_instructions_enabled === true;
-    const codexAppProcessStatus = useCodexProcessStatus();
+    const codexAppProcessStatus = useCodexProcessStatus({ savingProxy: savingProxySettings || savingCodexProxyEnv });
     const computerUseDocs = useCodexComputerUseDocs({ toast, toastError });
     const remoteControlStatus = useRemoteControlStatus({
         enabled: settingsDraft.codex_remote_control_enabled === true,
@@ -111,6 +111,8 @@ export default function CodexPage({
 
                     <ProxySettingsTab
                         accounts={accounts}
+                        proxyStatus={codexAppProcessStatus.proxyStatus}
+                        proxyReadFailed={!codexAppProcessStatus.proxyStatus && Boolean(codexAppProcessStatus.error)}
                         codexSessionSyncEnabled={codexSessionSyncEnabled}
                         maskAccountName={maskAccountName}
                         subscriptionModeActive={subscriptionModeActive}

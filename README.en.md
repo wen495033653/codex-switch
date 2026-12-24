@@ -17,7 +17,7 @@ Download the latest version from [GitHub Releases](https://github.com/wen4950336
 - **Session sync**: subscription mode and API mode share one session list, so earlier conversations stay usable after switching.
 - **Session manager**: browse and preview local sessions; archive, permanently delete, import and export them.
 - **Usage statistics**: token usage per account and API profile, with an estimated cost; the Bills page lists every request with its token breakdown and the price of each part.
-- **Codex proxy**: set a local HTTP/HTTPS proxy for the Codex app; turning it off removes the configuration.
+- **Codex proxy** lets the default Codex app, Chrome extension and Computer Use share a local HTTP/HTTPS proxy. While running, Codex Switch restores missing tool proxy settings after updates and preserves custom proxies. Badges reflect saved settings. Running tools may require a Codex restart.
 - **Also**: in-app updates, light and dark themes, Chinese and English UI, start at login, a support entry.
 
 All account data and settings stay on your device.

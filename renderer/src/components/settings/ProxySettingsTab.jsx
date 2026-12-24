@@ -84,8 +84,45 @@ export function CodexProcessCard({
     );
 }
 
+function ProxyStatusBadges({ enabled, status, readFailed }) {
+    const { t } = useI18n();
+    const targets = [['codex', 'Codex'], ['nodeRepl', t('Chrome 插件')], ['cuaRepl', 'Computer Use']];
+    const showTargets = enabled || targets.some(([key]) => status?.[key] && status[key] !== 'disabled');
+    if (!showTargets && !status?.restartRequired) return null;
+
+    const states = {
+        configured: ['active', t('已配置')],
+        pending: ['warning', t('待同步')],
+        disabled: ['muted', t('未启用')],
+        missing: ['muted', t('未检测到')],
+        custom: ['muted', t('自定义（不覆盖）')],
+        error: ['error', t('同步失败')]
+    };
+    return (
+        <div className="codex-computer-use-pills settings-proxy-status" role="status">
+            {showTargets && targets.map(([key, label]) => {
+                const state = status?.[key];
+                const [tone, text] = readFailed || (key === 'codex' && state === 'error')
+                    ? ['error', t('读取失败')]
+                    : states[state] || ['muted', t('检测中')];
+                return (
+                    <span key={key} className={`codex-computer-use-pill ${tone}`}>
+                        <span className="codex-computer-use-pill-dot" aria-hidden="true" />
+                        <span>{label}</span>
+                        <span className="codex-computer-use-pill-sep" aria-hidden="true">·</span>
+                        <span>{text}</span>
+                    </span>
+                );
+            })}
+            {status?.restartRequired && <span className="settings-section-desc">{t('当前会话可能仍用旧配置，建议重启 Codex。')}</span>}
+        </div>
+    );
+}
+
 export default function ProxySettingsTab({
     accounts = [],
+    proxyStatus,
+    proxyReadFailed,
     codexSessionSyncEnabled,
     maskAccountName,
     savingCodexProxyEnv,
@@ -228,11 +265,12 @@ export default function ProxySettingsTab({
                     disabled={saving}
                     onClick={() => setCodexProxyEnvEnabled(!proxyEnvEnabled)}
                 >
-                    <span className="settings-feature-switch-label settings-proxy-switch-label">{proxyEnvEnabled ? t('已配置') : t('未配置')}</span>
+                    <span className="settings-feature-switch-label settings-proxy-switch-label">{proxyEnvEnabled ? t('已启用') : t('未启用')}</span>
                     <span className="settings-switch" aria-hidden="true">
                         <span className="settings-switch-thumb" />
                     </span>
                 </button>
+                <ProxyStatusBadges enabled={proxyEnvEnabled} status={proxyStatus} readFailed={proxyReadFailed} />
             </section>
 
             <section className={`settings-section settings-app-card-section settings-remote-control-section ${remoteControlBlockedBySubscription ? 'disabled' : ''}`}>

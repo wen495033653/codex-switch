@@ -145,7 +145,7 @@ fn is_windows_style_path(path: &str) -> bool {
 
 fn running_codex_app_executables() -> Result<Vec<String>, String> {
     Ok(
-        super::super::codex_app_watcher::refresh_current_codex_app_processes()?
+        super::super::codex_app_watcher::cached_or_refresh_codex_app_processes()?
             .iter()
             .map(|process| process.executable_path.trim().to_string())
             .filter(|path| !path.is_empty())

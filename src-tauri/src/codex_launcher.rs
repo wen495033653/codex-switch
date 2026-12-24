@@ -17,6 +17,7 @@ mod process_control;
 mod process_permissions;
 mod proxy_env;
 pub(crate) mod remote_control;
+mod repl_proxy;
 mod shell;
 
 pub(crate) use cdp::stop_codex_api_quota_hooks;
@@ -31,16 +32,19 @@ pub(crate) use remote_control::{
 pub(crate) use shell::hide_command_window;
 
 pub(crate) fn start_codex_app_watcher() {
-    codex_app_watcher::start_codex_app_open_watcher(
-        codex_app_open::handle_codex_app_open,
-        crate::codex_computer_use::reconcile_unified_cua_browser_service_redirects,
-    );
+    codex_app_watcher::start_codex_app_open_watcher(codex_app_open::handle_codex_app_open, || {
+        crate::codex_computer_use::reconcile_unified_cua_browser_service_redirects();
+        proxy_env::reconcile_repl_proxy();
+    });
 }
 
 #[tauri::command]
 pub(crate) async fn get_current_codex_app_processes() -> Result<Value, String> {
     run_blocking("检测 Codex 进程", || {
-        codex_app_watcher::current_codex_app_processes_value(&codex_desktop_support_status())
+        let mut result =
+            codex_app_watcher::current_codex_app_processes_value(&codex_desktop_support_status())?;
+        result["proxyStatus"] = proxy_env::proxy_status();
+        Ok(result)
     })
     .await
 }
@@ -106,29 +110,31 @@ pub(crate) async fn set_codex_proxy_env_enabled(
 }
 
 fn set_codex_proxy_env_enabled_impl(enabled: bool, proxy_url: &str) -> Result<Value, String> {
-    let proxy_url = proxy_env::set_codex_proxy_env_file_enabled(enabled, proxy_url)?;
+    let save = proxy_env::save_proxy(enabled, proxy_url)?;
     let mut patch = json!({
         "codex_proxy_env_enabled": enabled
     });
     if enabled {
-        patch["codex_proxy_url"] = Value::String(proxy_url.clone());
+        patch["codex_proxy_url"] = Value::String(save.proxy_url.clone());
     }
     let settings = apply_codex_model_instructions_state_to_settings(
         proxy_env::apply_codex_proxy_env_state_to_settings(update_settings_value(&patch)?)?,
     )?;
     let remote_control_runtime = sync_remote_control_runtime_after_proxy_change(&settings);
+    let message = match (enabled, save.restart_required) {
+        (true, true) => "Codex 代理配置已启用，重启 Codex 后生效。",
+        (true, false) => "Codex 代理配置已启用。",
+        (false, true) => "Codex 代理配置已关闭，重启 Codex 后生效。",
+        (false, false) => "Codex 代理配置已关闭。",
+    };
 
     Ok(json!({
         "ok": true,
-        "message": if enabled {
-            "Codex 代理配置已启用，重启 Codex 后生效。"
-        } else {
-            "Codex 代理配置已关闭，重启 Codex 后生效。"
-        },
-        "restartRequired": true,
+        "message": message,
+        "restartRequired": save.restart_required,
         "settings": settings,
         "env_path": proxy_env::codex_env_path()?.to_string_lossy().to_string(),
-        "proxy_url": proxy_url,
+        "proxy_url": save.proxy_url,
         "remoteControl": remote_control_runtime
     }))
 }
@@ -185,9 +191,7 @@ mod proxy_settings_tests {
     use super::{proxy_env::codex_env_path, *};
     use std::{fs, path::PathBuf};
 
-    #[test]
-    #[ignore = "requires isolated USERPROFILE and APPDATA"]
-    fn proxy_save_reports_restart_and_preserves_other_env_values() {
+    fn check_fixture_home() {
         let test_home = PathBuf::from(
             std::env::var("CODEX_SWITCH_TEST_HOME").expect("explicit fixture home required"),
         );
@@ -195,18 +199,49 @@ mod proxy_settings_tests {
         assert!(crate::paths::app_data_dir()
             .unwrap()
             .starts_with(&test_home));
+    }
+
+    #[test]
+    #[ignore = "requires an isolated home with both generated REPL definitions, without proxies"]
+    fn proxy_watcher_repairs_desktop_regeneration() {
+        check_fixture_home();
+        let config = crate::paths::config_path().unwrap();
+        let original = fs::read(&config).unwrap();
+        update_settings_value(&json!({"codex_remote_control_enabled": false})).unwrap();
+        set_codex_proxy_env_enabled_impl(true, "127.0.0.1:10808").unwrap();
+        let saved = proxy_env::proxy_status();
+        for key in ["codex", "nodeRepl", "cuaRepl"] {
+            assert_eq!(saved[key], "configured");
+        }
+        fs::write(&config, &original).unwrap();
+        assert_eq!(proxy_env::proxy_status()["nodeRepl"], "pending");
+        assert_eq!(fs::read(&config).unwrap(), original);
+        proxy_env::reconcile_repl_proxy();
+        assert_eq!(proxy_env::proxy_status(), saved);
+    }
+
+    #[test]
+    #[ignore = "requires isolated USERPROFILE and APPDATA"]
+    fn proxy_save_reports_restart_and_preserves_other_env_values() {
+        check_fixture_home();
         let path = codex_env_path().unwrap();
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "FIXTURE_VALUE=preserved\n").unwrap();
         update_settings_value(&json!({"codex_remote_control_enabled": false})).unwrap();
+        let has_running = !codex_app_watcher::refresh_default_codex_root_processes()
+            .unwrap()
+            .is_empty();
         let enabled = set_codex_proxy_env_enabled_impl(true, "127.0.0.1:10808").unwrap();
-        assert_eq!(enabled["restartRequired"], true);
-        assert!(enabled["message"].as_str().unwrap().contains("重启 Codex"));
+        assert_eq!(enabled["restartRequired"], has_running);
+        assert_eq!(
+            enabled["message"].as_str().unwrap().contains("重启 Codex"),
+            has_running
+        );
         let content = fs::read_to_string(&path).unwrap();
         assert!(content.contains("FIXTURE_VALUE=preserved"));
         assert!(content.contains("HTTP_PROXY=http://127.0.0.1:10808"));
         let disabled = set_codex_proxy_env_enabled_impl(false, "").unwrap();
-        assert_eq!(disabled["restartRequired"], true);
+        assert_eq!(disabled["restartRequired"], has_running);
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "FIXTURE_VALUE=preserved\n"

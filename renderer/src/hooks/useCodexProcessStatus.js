@@ -11,7 +11,7 @@ function normalizePids(value) {
 
 // The running Codex desktop processes, polled every 3 s while the Codex page is open. Texts
 // are kept as the backend sent them; the view translates them.
-export function useCodexProcessStatus() {
+export function useCodexProcessStatus({ savingProxy = false } = {}) {
   const [codexAppProcessStatus, setCodexAppProcessStatus] = useState({
     loading: true,
     error: '',
@@ -45,6 +45,7 @@ export function useCodexProcessStatus() {
           loading: false,
           error: result && result.error ? String(result.error) : '',
           pids: normalizePids(result && result.pids),
+          proxyStatus: result?.proxyStatus,
           processCount: Number(result && result.processCount) || 0,
           supported: result && result.supported !== false,
           requiresUpdate: result && result.requiresUpdate === true,
@@ -66,7 +67,7 @@ export function useCodexProcessStatus() {
         });
       }
     }
-  }, { intervalMs: 3000 });
+  }, { intervalMs: 3000, enabled: !savingProxy });
 
   return codexAppProcessStatus;
 }

@@ -39,7 +39,7 @@ pub(super) fn browser_plugin_root(codex_home: &Path) -> PathBuf {
     openai_bundled_plugins_root(codex_home).join(BROWSER_PLUGIN_ID)
 }
 
-pub(super) fn unified_computer_use_plugin_root(codex_home: &Path) -> PathBuf {
+pub(crate) fn unified_computer_use_plugin_root(codex_home: &Path) -> PathBuf {
     openai_bundled_plugins_root(codex_home).join(UNIFIED_COMPUTER_USE_PLUGIN_ID)
 }
 
@@ -125,6 +125,25 @@ pub(super) fn discover_targets(homes: &[(String, PathBuf)]) -> Result<Discovered
     Ok(discovered)
 }
 
+pub(super) fn discover_unified_cua_redirect_targets(
+    homes: &[(String, PathBuf)],
+) -> Result<Vec<UnifiedCuaMcpTarget>, String> {
+    let mut targets = Vec::new();
+    for (scope, codex_home) in homes {
+        let home_browser_services = discover_browser_services_in_home(scope, codex_home)?;
+        if let Some(default_browser_service) = select_highest_version(&home_browser_services) {
+            discover_unified_cua_mcps_in_home(
+                scope,
+                codex_home,
+                &home_browser_services,
+                default_browser_service,
+                &mut targets,
+            )?;
+        }
+    }
+    Ok(targets)
+}
+
 fn discover_computer_use_in_home(
     scope: &str,
     codex_home: &Path,
@@ -203,6 +222,22 @@ fn discover_unified_cua_mcps_in_home(
         });
     }
     Ok(())
+}
+
+/// Follow the active Desktop version. A single installed plugin is unambiguous
+/// even on clients without a node_repl version hint.
+pub(crate) fn unified_mcp_for_proxy(
+    home: &Path,
+    version: Option<&str>,
+) -> Result<Option<PathBuf>, String> {
+    let root = unified_computer_use_plugin_root(home);
+    let versions = scan_plugin_version_dirs(&root, "Unified Computer Use")?;
+    let single = versions.len() == 1;
+    Ok(versions
+        .into_iter()
+        .find(|(v, _)| version.map_or(single, |expected| expected == v))
+        .map(|(_, path)| path.join(UNIFIED_MCP_FILE_NAME))
+        .filter(|path| is_real_file(path)))
 }
 
 fn scan_plugin_version_dirs(

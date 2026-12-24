@@ -52,6 +52,7 @@ const EVENT_LOG: LogFile = LogFile {
 const TIMELINE_EVENTS: &[&str] = &[
     "app_start",
     "codex_desktop_support_status",
+    "codex_repl_proxy_synced",
     "codex_app_restart_command_finish",
     "codex_app_relaunch_processes_start",
     "codex_app_relaunch_processes_finish",
@@ -92,6 +93,11 @@ const DEV_ONLY_EVENTS: &[&str] = &[
 /// The dev log's one-line description; events not listed fall back to a generic text.
 const EVENT_MESSAGES: &[(&str, &str)] = &[
     ("app_start", "应用启动"),
+    (
+        "codex_repl_proxy_synced",
+        "已同步 Codex 浏览器与 Computer Use 代理",
+    ),
+    ("codex_repl_proxy_sync_error", "同步 Codex 工具代理失败"),
     ("api_mode_switch_error", "API 配置切换失败"),
     (
         "codex_remote_control_runtime_sync_error",

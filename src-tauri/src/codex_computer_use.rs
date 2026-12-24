@@ -4,14 +4,17 @@ mod markdown_patch;
 mod model;
 mod unified_mcp_patch;
 
+pub(crate) use discovery::{unified_computer_use_plugin_root, unified_mcp_for_proxy};
+
 #[cfg(test)]
 mod tests;
 
 use self::{
     browser_js_patch::{apply_browser_service_js_patch, inspect_browser_service_js},
     discovery::{
-        browser_service_backup_path, computer_use_backups_dir, discover_codex_homes,
-        discover_targets, is_real_file, legacy_computer_use_backup_path,
+        browser_plugin_root, browser_service_backup_path, computer_use_backups_dir,
+        discover_codex_homes, discover_targets, discover_unified_cua_redirect_targets,
+        is_real_file, legacy_computer_use_backup_path, openai_bundled_plugins_root,
         remove_backup_file_and_prune, unified_cua_mcp_backup_path, CONFIRMATIONS_FILE_NAME,
         GUIDANCE_FILE_NAME,
     },
@@ -32,7 +35,7 @@ use crate::{
     app_log::{log_event, log_event_once},
     atomic_file::write_file_atomically,
     blocking_task::run_blocking,
-    paths::ensure_parent_dir,
+    paths::{codex_app_instances_dir, ensure_parent_dir},
 };
 use serde_json::{json, Value};
 use std::{
@@ -40,10 +43,60 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Mutex, TryLockError},
+    time::SystemTime,
 };
 
 const MAX_MANAGED_FILE_BYTES: u64 = 32 * 1024 * 1024;
 static COMPUTER_USE_DOCS_LOCK: Mutex<()> = Mutex::new(());
+static REDIRECT_RECONCILE_CACHE: Mutex<Option<RedirectReconcileCache>> = Mutex::new(None);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    exists: bool,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl FileStamp {
+    fn capture(path: PathBuf) -> Self {
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => Self {
+                path,
+                exists: true,
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            },
+            Err(_) => Self {
+                path,
+                exists: false,
+                len: 0,
+                modified: None,
+            },
+        }
+    }
+
+    fn matches_disk(&self) -> bool {
+        Self::capture(self.path.clone()) == *self
+    }
+}
+
+struct RedirectReconcileCache {
+    backup_root: PathBuf,
+    stamps: Vec<FileStamp>,
+}
+
+impl RedirectReconcileCache {
+    fn matches_disk(&self, backup_root: &Path) -> bool {
+        self.backup_root == backup_root && self.stamps.iter().all(FileStamp::matches_disk)
+    }
+}
+
+fn invalidate_redirect_reconcile_cache() {
+    if let Ok(mut cache) = REDIRECT_RECONCILE_CACHE.lock() {
+        *cache = None;
+    }
+}
 
 #[tauri::command]
 pub(crate) async fn inspect_codex_computer_use_docs() -> Result<Value, String> {
@@ -84,9 +137,30 @@ pub(crate) fn reconcile_unified_cua_browser_service_redirects() {
     };
 
     let result = (|| -> Result<Vec<String>, String> {
-        let homes = discover_codex_homes()?;
         let backup_root = computer_use_backups_dir()?;
-        reconcile_unified_cua_redirects_in_homes(&homes, &backup_root)
+        if let Ok(cache) = REDIRECT_RECONCILE_CACHE.lock() {
+            if cache
+                .as_ref()
+                .is_some_and(|entry| entry.matches_disk(&backup_root))
+            {
+                return Ok(Vec::new());
+            }
+        }
+        invalidate_redirect_reconcile_cache();
+
+        let homes = discover_codex_homes()?;
+        let instances_dir = codex_app_instances_dir()?;
+        let (reapplied, targets) =
+            reconcile_unified_cua_redirects_with_targets(&homes, &backup_root)?;
+        if let Some(stamps) = build_redirect_reconcile_stamps(&instances_dir, &homes, &targets) {
+            if let Ok(mut cache) = REDIRECT_RECONCILE_CACHE.lock() {
+                *cache = Some(RedirectReconcileCache {
+                    backup_root,
+                    stamps,
+                });
+            }
+        }
+        Ok(reapplied)
     })();
 
     match result {
@@ -124,6 +198,7 @@ fn inspect_codex_computer_use_docs_impl() -> Result<Value, String> {
 
 fn clear_codex_computer_use_restrictions_impl() -> Result<Value, String> {
     let _guard = lock_docs_io()?;
+    invalidate_redirect_reconcile_cache();
     let homes = discover_codex_homes()?;
     let backup_root = computer_use_backups_dir()?;
     let report = clear_restrictions_in_homes(&homes, &backup_root).inspect_err(|err| {
@@ -163,6 +238,7 @@ fn clear_codex_computer_use_restrictions_impl() -> Result<Value, String> {
 
 fn restore_codex_computer_use_docs_impl() -> Result<Value, String> {
     let _guard = lock_docs_io()?;
+    invalidate_redirect_reconcile_cache();
     let homes = discover_codex_homes()?;
     let backup_root = computer_use_backups_dir()?;
     let report = restore_in_homes(&homes, &backup_root).inspect_err(|err| {
@@ -217,7 +293,7 @@ fn format_clear_message(summary: &DocsInspectSummary, updated_total: usize) -> S
     }
 }
 
-fn lock_docs_io() -> Result<std::sync::MutexGuard<'static, ()>, String> {
+pub(crate) fn lock_docs_io() -> Result<std::sync::MutexGuard<'static, ()>, String> {
     COMPUTER_USE_DOCS_LOCK
         .lock()
         .map_err(|_| "Computer Use 文档操作锁异常".to_string())
@@ -527,15 +603,24 @@ fn restore_in_homes(
     Ok(report)
 }
 
+#[cfg(test)]
 fn reconcile_unified_cua_redirects_in_homes(
     homes: &[(String, PathBuf)],
     backup_root: &Path,
 ) -> Result<Vec<String>, String> {
-    let targets = discover_targets(homes)?;
+    let (reapplied, _) = reconcile_unified_cua_redirects_with_targets(homes, backup_root)?;
+    Ok(reapplied)
+}
+
+fn reconcile_unified_cua_redirects_with_targets(
+    homes: &[(String, PathBuf)],
+    backup_root: &Path,
+) -> Result<(Vec<String>, Vec<model::UnifiedCuaMcpTarget>), String> {
+    let targets = discover_unified_cua_redirect_targets(homes)?;
     let mut reapplied = Vec::new();
     let mut browser_service_applied_cache: HashMap<PathBuf, bool> = HashMap::new();
 
-    for target in &targets.unified_cua_mcps {
+    for target in &targets {
         let current = read_utf8_file(&target.mcp_json_path, ManagedFileKind::UnifiedCuaMcpJson)?;
         let state = inspect_unified_cua_mcp_json(&current, &target.target_browser_service_path);
         // Fast path: skip reading the 2.4MB browser-service.mjs unless `.mcp.json` drifted back
@@ -583,7 +668,33 @@ fn reconcile_unified_cua_redirects_in_homes(
         }
     }
 
-    Ok(reapplied)
+    Ok((reapplied, targets))
+}
+
+fn build_redirect_reconcile_stamps(
+    instances_dir: &Path,
+    homes: &[(String, PathBuf)],
+    targets: &[model::UnifiedCuaMcpTarget],
+) -> Option<Vec<FileStamp>> {
+    let mut stamps = vec![FileStamp::capture(instances_dir.to_path_buf())];
+    for (scope, home) in homes {
+        let unified_root = unified_computer_use_plugin_root(home);
+        let has_target = targets.iter().any(|target| target.scope == *scope);
+        // Avoid caching a partial state where the plugin directory exists without `.mcp.json`.
+        if unified_root.exists() && !has_target {
+            return None;
+        }
+        stamps.push(FileStamp::capture(openai_bundled_plugins_root(home)));
+        stamps.push(FileStamp::capture(browser_plugin_root(home)));
+        stamps.push(FileStamp::capture(unified_root));
+    }
+    for target in targets {
+        stamps.push(FileStamp::capture(target.mcp_json_path.clone()));
+        stamps.push(FileStamp::capture(
+            target.target_browser_service_path.clone(),
+        ));
+    }
+    Some(stamps)
 }
 
 fn write_target_with_optional_backup(

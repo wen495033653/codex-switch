@@ -198,6 +198,29 @@ pub(crate) fn default_codex_processes(
         .collect()
 }
 
+fn default_codex_root_processes_from(
+    processes: &[CodexProcess],
+    instances_dir: &Path,
+) -> Vec<(u64, u64)> {
+    codex_open_signature(&default_codex_processes(processes, instances_dir)).root_processes
+}
+
+pub(super) fn current_default_codex_root_processes() -> Vec<(u64, u64)> {
+    let Ok(instances) = codex_app_instances_dir() else {
+        return Vec::new();
+    };
+    let Ok(snapshot) = current_codex_app_processes_state().lock() else {
+        return Vec::new();
+    };
+    default_codex_root_processes_from(&snapshot.processes, &instances)
+}
+
+pub(super) fn refresh_default_codex_root_processes() -> Result<Vec<(u64, u64)>, String> {
+    let instances = codex_app_instances_dir()?;
+    let processes = refresh_current_codex_app_processes()?;
+    Ok(default_codex_root_processes_from(&processes, &instances))
+}
+
 pub(crate) fn refresh_default_codex_app_processes() -> Result<Vec<CodexProcess>, String> {
     let processes = refresh_current_codex_app_processes()?;
     Ok(default_codex_processes(
