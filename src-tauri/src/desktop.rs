@@ -192,6 +192,14 @@ fn request_app_quit(app: &AppHandle) {
     app.exit(0);
 }
 
+#[cfg(not(windows))]
+pub(crate) fn request_app_restart(app: &AppHandle) {
+    app.state::<AppRuntime>()
+        .is_quitting
+        .store(true, Ordering::SeqCst);
+    app.request_restart();
+}
+
 pub(crate) fn setup_tray(app: &AppHandle) -> Result<(), String> {
     let show_item = MenuItem::with_id(
         app,

@@ -1,3 +1,5 @@
+#[cfg(not(windows))]
+use crate::desktop::request_app_restart;
 use crate::{
     blocking_task::run_blocking,
     json_util::{bool_field, raw_string_field, string_field},
@@ -30,8 +32,11 @@ pub(crate) async fn download_update(
 }
 
 #[tauri::command]
-pub(crate) fn install_update(runtime: State<'_, Arc<UpdateRuntime>>) -> Result<Value, String> {
-    install_update_impl(runtime)
+pub(crate) async fn install_update(
+    app: AppHandle,
+    runtime: State<'_, Arc<UpdateRuntime>>,
+) -> Result<Value, String> {
+    install_update_impl(app, runtime).await
 }
 
 #[tauri::command]
@@ -172,17 +177,35 @@ async fn download_update_impl(
     }))
 }
 
-fn install_update_impl(runtime: State<'_, Arc<UpdateRuntime>>) -> Result<Value, String> {
-    let (update, bytes) = read_pending_update(runtime.inner().as_ref())?
-        .and_then(|(update, bytes)| bytes.map(|value| (update, value)))
-        .ok_or_else(|| "更新尚未下载完成".to_string())?;
-    update
-        .install(&bytes)
-        .map_err(|err| format!("安装更新失败: {err}"))?;
+async fn install_update_impl(
+    app: AppHandle,
+    runtime: State<'_, Arc<UpdateRuntime>>,
+) -> Result<Value, String> {
+    let runtime = Arc::clone(runtime.inner());
+    run_blocking("安装更新", move || {
+        install_pending_update(runtime.as_ref())
+    })
+    .await?;
+
+    #[cfg(not(windows))]
+    request_app_restart(&app);
+
+    #[cfg(windows)]
+    let _ = &app;
+
     Ok(json!({
         "ok": true,
         "message": "正在重启安装"
     }))
+}
+
+fn install_pending_update(runtime: &UpdateRuntime) -> Result<(), String> {
+    let (update, bytes) = read_pending_update(runtime)?
+        .and_then(|(update, bytes)| bytes.map(|value| (update, value)))
+        .ok_or_else(|| "更新尚未下载完成".to_string())?;
+    update
+        .install(&bytes)
+        .map_err(|err| format!("安装更新失败: {err}"))
 }
 
 fn emit_download_started(app: &AppHandle, info: &Value) {
@@ -327,4 +350,18 @@ fn read_pending_update(runtime: &UpdateRuntime) -> Result<PendingUpdateData, Str
                 .as_ref()
                 .map(|item| (item.update.clone(), item.bytes.clone()))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn install_pending_update_rejects_missing_download() {
+        let runtime = UpdateRuntime::default();
+        assert_eq!(
+            install_pending_update(&runtime),
+            Err("更新尚未下载完成".to_string())
+        );
+    }
 }
