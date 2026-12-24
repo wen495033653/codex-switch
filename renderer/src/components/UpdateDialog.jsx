@@ -2,6 +2,8 @@ import ConfirmDialog from './ConfirmDialog';
 import { useI18n } from '../i18n';
 
 function getUpdateStatusText(updateModal, t) {
+    if (updateModal.status === 'installing') return t('正在安装更新...');
+    if (updateModal.status === 'restarting') return t('正在重启...');
     if (updateModal.status === 'downloaded') return t('已下载完成，重启后安装');
     if (updateModal.status === 'downloading') return t('下载中 {progress}%', { progress: Math.round(updateModal.progress || 0) });
     if (updateModal.status === 'error') return t('更新失败');
@@ -79,6 +81,7 @@ function UpdateNotes({ notes }) {
 export default function UpdateDialog({ updateModal, onConfirm, onCancel }) {
     const { language, t, translateRuntimeText } = useI18n();
     const progress = Math.max(0, Math.min(100, updateModal.progress || 0));
+    const statusText = getUpdateStatusText(updateModal, t);
 
     return (
         <ConfirmDialog
@@ -99,7 +102,7 @@ export default function UpdateDialog({ updateModal, onConfirm, onCancel }) {
                     <div className="update-dialog-card">
                         <div className="update-dialog-row">
                             <span className="update-dialog-label">{t('更新状态')}</span>
-                            <span className="update-dialog-value">{getUpdateStatusText(updateModal, t)}</span>
+                            <span className="update-dialog-value">{statusText}</span>
                         </div>
                         {updateModal.status === 'downloading' && (
                             <div
@@ -123,12 +126,14 @@ export default function UpdateDialog({ updateModal, onConfirm, onCancel }) {
                             </div>
                         )}
                     </div>
-                    <div className="update-dialog-tip">{t('下载完成后点击“重启安装”，应用会自动退出并安装新版本。')}</div>
+                    {updateModal.status !== 'installing' && updateModal.status !== 'restarting' && (
+                        <div className="update-dialog-tip">{t('下载完成后点击“重启安装”，应用会自动退出并安装新版本。')}</div>
+                    )}
                 </div>
             )}
             isLoading={updateModal.loading}
             confirmText={updateModal.status === 'downloaded' ? t('重启安装') : t('下载更新')}
-            loadingText={updateModal.status === 'downloading' ? t('下载中 {progress}%', { progress: Math.round(updateModal.progress || 0) }) : t('处理中...')}
+            loadingText={statusText}
             cancelText={t('稍后')}
             onConfirm={onConfirm}
             onCancel={onCancel}

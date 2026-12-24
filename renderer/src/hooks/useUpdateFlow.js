@@ -13,6 +13,20 @@ const createUpdateModalState = () => ({
   error: ''
 });
 
+function downloadedState(prev, update) {
+  return {
+    ...prev,
+    visible: true,
+    loading: false,
+    status: 'downloaded',
+    remoteVersion: update?.version || prev.remoteVersion,
+    notes: update?.release_notes || prev.notes,
+    publishedAt: update?.release_date || prev.publishedAt,
+    progress: 100,
+    error: ''
+  };
+}
+
 export function useUpdateFlow({
   settings,
   settingsLoaded,
@@ -25,39 +39,16 @@ export function useUpdateFlow({
 
   const applyUpdateStatus = (data) => {
     if (!data || typeof data !== 'object') return;
-    if (data.status === 'downloading') {
-      const percent = data.progress && Number.isFinite(Number(data.progress.percent))
-        ? Math.max(0, Math.min(100, Number(data.progress.percent)))
-        : 0;
-      // Progress arrives for every downloaded chunk; keeping the same object until the shown
-      // percent changes saves a re-render of the whole App per chunk.
-      setUpdateModal(prev => (
-        prev.status === 'downloading' && Math.round(prev.progress) === Math.round(percent)
-          ? prev
-          : {
-            ...prev,
-            visible: true,
-            loading: true,
-            status: 'downloading',
-            progress: percent,
-            error: ''
-          }
-      ));
-      return;
-    }
-    if (data.status === 'downloaded') {
-      const update = data.update || {};
-      setUpdateModal(prev => ({
-        ...prev,
-        visible: true,
-        loading: false,
-        status: 'downloaded',
-        remoteVersion: update.version || prev.remoteVersion,
-        notes: update.release_notes || prev.notes,
-        publishedAt: update.release_date || prev.publishedAt,
-        progress: 100,
-        error: ''
-      }));
+    if (data.status === 'downloading' || data.status === 'downloaded') {
+      setUpdateModal(prev => {
+        // A late progress event must not undo completion, installation or a reported failure.
+        if (!['idle', 'available', 'downloading'].includes(prev.status)) return prev;
+        if (data.status === 'downloaded') return downloadedState(prev, data.update);
+        const value = Number(data.progress?.percent);
+        const percent = Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : 0;
+        if (prev.status === 'downloading' && Math.round(prev.progress) === Math.round(percent)) return prev;
+        return { ...prev, visible: true, loading: true, status: 'downloading', progress: percent, error: '' };
+      });
       return;
     }
     if (data.status === 'error') {
@@ -125,38 +116,34 @@ export function useUpdateFlow({
   };
 
   const confirmUpdateAction = async () => {
-    setUpdateModal(prev => ({ ...prev, loading: true }));
+    if (updateModal.loading) return;
+    const installing = updateModal.status === 'downloaded';
     try {
-      if (updateModal.status === 'downloaded') {
+      if (installing) {
         if (typeof window.api.installUpdate !== 'function') {
           throw new Error('更新接口未加载，请重启 Codex Switch');
         }
+        setUpdateModal(prev => ({ ...prev, loading: true, status: 'installing' }));
         await window.api.installUpdate();
+        setUpdateModal(prev => ({ ...prev, status: 'restarting' }));
         return;
       }
       if (typeof window.api.downloadUpdate !== 'function') {
         throw new Error('更新接口未加载，请重启 Codex Switch');
       }
-      window.api.downloadUpdate().catch(err => {
-        const message = getErrorMessage(err, '下载更新失败');
-        toast(message, 7000);
-        setUpdateModal(prev => ({
-          ...prev,
-          loading: false,
-          status: 'error',
-          error: message
-        }));
-      });
       setUpdateModal(prev => ({
         ...prev,
         loading: true,
         status: 'downloading',
+        progress: 0,
         error: ''
       }));
       toast('已开始下载更新');
+      const result = await window.api.downloadUpdate();
+      setUpdateModal(prev => prev.status === 'downloading' ? downloadedState(prev, result?.update) : prev);
     } catch (err) {
-      const message = getErrorMessage(err, '更新操作失败');
-      toast(message);
+      const message = getErrorMessage(err, installing ? '更新操作失败' : '下载更新失败');
+      toast(message, 7000);
       setUpdateModal(prev => ({
         ...prev,
         loading: false,

@@ -51,6 +51,8 @@ const EVENT_LOG: LogFile = LogFile {
 /// timer, so the file reads as a timeline.
 const TIMELINE_EVENTS: &[&str] = &[
     "app_start",
+    "app_update_quit_skipped",
+    "app_update_restart_requested",
     "codex_desktop_support_status",
     "codex_repl_proxy_synced",
     "codex_app_restart_command_finish",
@@ -93,6 +95,11 @@ const DEV_ONLY_EVENTS: &[&str] = &[
 /// The dev log's one-line description; events not listed fall back to a generic text.
 const EVENT_MESSAGES: &[(&str, &str)] = &[
     ("app_start", "应用启动"),
+    ("app_update_quit_skipped", "正在安装更新，已拦截退出请求"),
+    ("app_update_restart_requested", "已请求更新后重启"),
+    ("app_update_install_error", "安装更新失败"),
+    ("app_update_restart_marker_error", "处理更新重启标记失败"),
+    ("app_update_status_emit_error", "发送更新状态失败"),
     (
         "codex_repl_proxy_synced",
         "已同步 Codex 浏览器与 Computer Use 代理",

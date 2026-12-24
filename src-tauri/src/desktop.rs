@@ -1,11 +1,19 @@
 use crate::{
-    app_log::log_event_once,
+    app_log::{log_event, log_event_once},
+    atomic_file::write_file_atomically,
     json_util::{bool_field, string_field},
+    paths::{app_data_dir, ensure_parent_dir},
     settings::{read_settings_value, update_settings_value},
 };
 use serde_json::{json, Value};
 use std::{
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    fs,
+    io::ErrorKind,
+    path::Path,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Mutex, MutexGuard,
+    },
     thread,
     time::Duration as StdDuration,
 };
@@ -17,6 +25,7 @@ use tauri::{
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 use tauri_plugin_autostart::ManagerExt as AutoStartManagerExt;
+use time::OffsetDateTime;
 
 const MAIN_WINDOW_LABEL: &str = "main";
 const MAIN_WINDOW_ACTIVITY_EVENT: &str = "main-window-activity";
@@ -95,13 +104,45 @@ pub(crate) fn sync_system_auto_start_from_settings(app: &AppHandle) -> Result<()
 
 #[derive(Default)]
 pub(crate) struct AppRuntime {
+    // The UI thread and the async command must not both observe an idle app and proceed.
+    // Hold this only while changing the two flags, never during installation.
+    exit_transition: Mutex<()>,
     pub(super) is_quitting: AtomicBool,
+    pub(super) is_installing_update: AtomicBool,
     pub(crate) window_state_save_generation: AtomicU64,
     pub(crate) window_state_save_worker_running: AtomicBool,
     pub(super) main_window_visible: AtomicBool,
     pub(super) main_window_minimized: AtomicBool,
     pub(super) main_window_focused: AtomicBool,
     pub(super) pending_main_window_maximize: AtomicBool,
+}
+
+impl AppRuntime {
+    pub(super) fn lock_exit_transition(&self) -> Result<MutexGuard<'_, ()>, String> {
+        self.exit_transition.lock().map_err(|err| {
+            log_event(
+                "app_exit_transition_error",
+                json!({ "error": err.to_string() }),
+            );
+            "应用退出状态锁异常".to_string()
+        })
+    }
+
+    pub(super) fn try_begin_quit(&self, trigger: &str) -> bool {
+        let Ok(transition) = self.lock_exit_transition() else {
+            return false;
+        };
+        if !self.is_installing_update.load(Ordering::SeqCst) {
+            self.is_quitting.store(true, Ordering::SeqCst);
+            return true;
+        }
+        drop(transition);
+        log_event(
+            "app_update_quit_skipped",
+            json!({ "trigger": trigger, "reason": "installing_update" }),
+        );
+        false
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,11 +226,69 @@ const TRAY_SHOW_MAIN_WINDOW_ID: &str = "tray-show-main-window";
 
 const TRAY_QUIT_ID: &str = "tray-quit";
 
+const UPDATE_RESTART_MARKER: &str = ".show-window-after-update-restart";
+const UPDATE_RESTART_TTL_SECONDS: i64 = 10 * 60;
+
+fn write_update_restart_marker(path: &Path, timestamp: i64) -> Result<(), String> {
+    ensure_parent_dir(path)?;
+    write_file_atomically(path, timestamp.to_string().as_bytes())
+}
+
+pub(super) fn mark_update_restart() {
+    let result = app_data_dir().and_then(|dir| {
+        write_update_restart_marker(
+            &dir.join(UPDATE_RESTART_MARKER),
+            OffsetDateTime::now_utc().unix_timestamp(),
+        )
+    });
+    if let Err(err) = result {
+        log_event(
+            "app_update_restart_marker_error",
+            json!({ "stage": "write", "error": err }),
+        );
+    }
+}
+
+fn remove_update_restart_marker(path: &Path) -> Result<(), String> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(format!("删除更新重启标记失败 {}: {err}", path.display())),
+    }
+}
+
+#[cfg(windows)]
+pub(super) fn cancel_update_restart() {
+    if let Err(err) = app_data_dir()
+        .and_then(|dir| remove_update_restart_marker(&dir.join(UPDATE_RESTART_MARKER)))
+    {
+        log_event(
+            "app_update_restart_marker_error",
+            json!({ "stage": "cancel", "error": err }),
+        );
+    }
+}
+
+fn consume_update_restart_marker(path: &Path) -> Result<bool, String> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(format!("读取更新重启标记失败 {}: {err}", path.display())),
+    };
+    remove_update_restart_marker(path)?;
+    let timestamp = text
+        .parse::<i64>()
+        .map_err(|err| format!("更新重启标记时间戳无效: {err}"))?;
+    let age = OffsetDateTime::now_utc()
+        .unix_timestamp()
+        .saturating_sub(timestamp);
+    Ok((0..UPDATE_RESTART_TTL_SECONDS).contains(&age))
+}
+
 fn request_app_quit(app: &AppHandle) {
-    app.state::<AppRuntime>()
-        .is_quitting
-        .store(true, Ordering::SeqCst);
-    app.exit(0);
+    if app.state::<AppRuntime>().try_begin_quit("tray") {
+        app.exit(0);
+    }
 }
 
 #[cfg(not(windows))]
@@ -266,32 +365,63 @@ fn dev_log_webview_url(app: &AppHandle) -> WebviewUrl {
     WebviewUrl::App("index.html".into())
 }
 
+fn restore_window_activity(
+    runtime: &AppRuntime,
+    unminimize: impl FnOnce() -> Result<(), String>,
+    show: impl FnOnce() -> Result<(), String>,
+    focus: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match unminimize() {
+        Ok(()) => runtime.main_window_minimized.store(false, Ordering::SeqCst),
+        Err(err) => log_window_visibility_error("unminimize", err),
+    }
+    show()?;
+    runtime.main_window_visible.store(true, Ordering::SeqCst);
+    match focus() {
+        Ok(()) => runtime.main_window_focused.store(true, Ordering::SeqCst),
+        Err(err) => log_window_visibility_error("set_focus", err),
+    }
+    Ok(())
+}
+
 fn show_main_window(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
     let runtime = app.state::<AppRuntime>();
-    if window.is_minimized().unwrap_or(false) {
-        let _ = window.unminimize();
-    }
-    runtime.main_window_visible.store(true, Ordering::SeqCst);
-    runtime.main_window_minimized.store(false, Ordering::SeqCst);
-    runtime.main_window_focused.store(true, Ordering::SeqCst);
-    window
-        .show()
-        .map_err(|err| format!("显示主窗口失败: {err}"))?;
-    set_webview_window_content_visible(window, true)?;
-    if runtime
-        .pending_main_window_maximize
-        .swap(false, Ordering::SeqCst)
-    {
-        if let Err(err) = window.maximize() {
-            log_window_visibility_error(
-                "restore_maximize",
-                format!("恢复窗口最大化状态失败: {err}"),
-            );
+    let unminimize = || {
+        if window
+            .is_minimized()
+            .map_err(|err| format!("读取最小化状态失败: {err}"))?
+        {
+            window
+                .unminimize()
+                .map_err(|err| format!("恢复主窗口失败: {err}"))?;
         }
-    }
-    let _ = window.set_focus();
+        Ok(())
+    };
+    let show = || {
+        window
+            .show()
+            .map_err(|err| format!("显示主窗口失败: {err}"))?;
+        set_webview_window_content_visible(window, true)
+    };
+    let focus = || {
+        if runtime
+            .pending_main_window_maximize
+            .swap(false, Ordering::SeqCst)
+        {
+            if let Err(err) = window.maximize() {
+                log_window_visibility_error(
+                    "restore_maximize",
+                    format!("恢复窗口最大化状态失败: {err}"),
+                );
+            }
+        }
+        window
+            .set_focus()
+            .map_err(|err| format!("聚焦主窗口失败: {err}"))
+    };
+    let result = restore_window_activity(&runtime, unminimize, show, focus);
     emit_main_window_activity(app, current_main_window_activity(app));
-    Ok(())
+    result
 }
 
 fn hide_main_window(app: &AppHandle, window: &WebviewWindow) -> Result<(), String> {
@@ -388,11 +518,24 @@ pub(crate) fn restore_main_window_state(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn should_start_hidden(args: &[String]) -> Result<bool, String> {
+fn should_start_hidden(
+    args: &[String],
+    marker: &Path,
+    read_settings: impl FnOnce() -> Result<Value, String>,
+) -> Result<bool, String> {
+    // Consume the marker on every launch, even if the installer dropped the autostart argument.
+    match consume_update_restart_marker(marker) {
+        Ok(true) => return Ok(false),
+        Ok(false) => {}
+        Err(err) => log_event(
+            "app_update_restart_marker_error",
+            json!({ "stage": "consume", "error": err }),
+        ),
+    }
     if !args.iter().any(|arg| arg == AUTO_START_LAUNCH_ARG) {
         return Ok(false);
     }
-    let settings = read_settings_value()?;
+    let settings = read_settings()?;
     Ok(string_field(&settings, "auto_start_launch_mode") == "tray")
 }
 
@@ -403,9 +546,13 @@ pub(crate) fn apply_main_window_startup_behavior(
     let Some(window) = main_window(app) else {
         return Ok(());
     };
-    match should_start_hidden(args) {
+    let hidden = app_data_dir().and_then(|dir| {
+        should_start_hidden(args, &dir.join(UPDATE_RESTART_MARKER), read_settings_value)
+    });
+    match hidden {
         Ok(true) => hide_main_window(app, &window),
-        Ok(false) => show_main_window(app, &window),
+        Ok(false) => show_main_window(app, &window)
+            .inspect_err(|err| log_window_visibility_error("startup_show", err.clone())),
         Err(err) => {
             if let Err(show_err) = show_main_window(app, &window) {
                 log_window_visibility_error("startup_show_fallback", show_err);
@@ -586,6 +733,55 @@ fn handle_main_window_close(window: &tauri::Window, api: &CloseRequestApi) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_window_activity_only_records_successful_steps() {
+        let app = AppRuntime::default();
+        app.main_window_minimized.store(true, Ordering::SeqCst);
+        let failed = || Err("fixture window error".to_string());
+        let succeeded = || Ok(());
+
+        let error = restore_window_activity(&app, failed, failed, || {
+            panic!("cannot focus a hidden window")
+        });
+        assert_eq!(error, Err("fixture window error".to_string()));
+        assert!(app.main_window_minimized.load(Ordering::SeqCst));
+        assert!(!app.main_window_visible.load(Ordering::SeqCst));
+        assert!(!app.main_window_focused.load(Ordering::SeqCst));
+
+        restore_window_activity(&app, succeeded, succeeded, failed).unwrap();
+        assert!(!app.main_window_minimized.load(Ordering::SeqCst));
+        assert!(app.main_window_visible.load(Ordering::SeqCst));
+        assert!(!app.main_window_focused.load(Ordering::SeqCst));
+
+        restore_window_activity(&app, succeeded, succeeded, succeeded).unwrap();
+        assert!(app.main_window_focused.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn update_restart_overrides_tray_autostart_once_and_discards_expired_markers() {
+        let marker = std::env::temp_dir().join(format!(
+            "codex-switch-restart-marker-{}",
+            std::process::id()
+        ));
+        let args = [AUTO_START_LAUNCH_ARG.to_string()];
+        let tray = || Ok(json!({ "auto_start_launch_mode": "tray" }));
+        let hidden = || should_start_hidden(&args, &marker, tray).unwrap();
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+
+        write_update_restart_marker(&marker, now).unwrap();
+        assert!(!hidden());
+        assert!(!marker.exists());
+        assert!(hidden());
+
+        write_update_restart_marker(&marker, now - UPDATE_RESTART_TTL_SECONDS).unwrap();
+        assert!(hidden());
+        assert!(!marker.exists());
+
+        write_update_restart_marker(&marker, now).unwrap();
+        assert!(!should_start_hidden(&[], &marker, tray).unwrap());
+        assert!(hidden());
+    }
 
     #[test]
     fn validate_system_auto_start_rejects_enabled_in_dev_mode() {

@@ -3,6 +3,8 @@ use crate::json_util::string_field;
 #[cfg(target_os = "macos")]
 use crate::paths::home_dir;
 use serde_json::{json, Value};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 #[cfg(windows)]
@@ -14,7 +16,7 @@ const WINDOWS_LEGACY_CODEX_DESKTOP_EXECUTABLE_NAME: &str = "Codex.exe";
 #[cfg(target_os = "macos")]
 const MACOS_CODEX_DESKTOP_APP_NAMES: [&str; 2] = ["ChatGPT.app", "Codex.app"];
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const MACOS_CODEX_DESKTOP_EXECUTABLE_NAME: &str = "ChatGPT";
 
 #[cfg(target_os = "macos")]
@@ -51,7 +53,10 @@ pub(super) fn codex_app_executable() -> Result<String, String> {
 
 pub(crate) fn codex_desktop_cli_source_path() -> Result<PathBuf, String> {
     let mut hosts = running_codex_app_executables()?;
-    if let Some(cli_path) = first_existing_cli_path(&hosts) {
+    // A running Windows host should not require a registry lookup. On macOS search both
+    // groups together so a non-executable CLI never hides a usable installed candidate.
+    #[cfg(windows)]
+    if let Some(cli_path) = first_existing_cli_path(&hosts)? {
         return Ok(cli_path);
     }
     extend_unique_paths(
@@ -59,7 +64,7 @@ pub(crate) fn codex_desktop_cli_source_path() -> Result<PathBuf, String> {
         installed_codex_app_desktop_executable_candidates()?,
     );
 
-    first_existing_cli_path(&hosts).ok_or_else(|| {
+    first_existing_cli_path(&hosts)?.ok_or_else(|| {
         let status = codex_desktop_support_status();
         let message = string_field(&status, "message");
         if message.is_empty() {
@@ -70,11 +75,46 @@ pub(crate) fn codex_desktop_cli_source_path() -> Result<PathBuf, String> {
     })
 }
 
-fn first_existing_cli_path(hosts: &[String]) -> Option<PathBuf> {
-    hosts
+fn first_existing_cli_path(hosts: &[String]) -> Result<Option<PathBuf>, String> {
+    #[cfg(target_os = "macos")]
+    let candidates = macos_cli_candidates(hosts);
+    #[cfg(not(target_os = "macos"))]
+    let candidates = hosts
         .iter()
-        .flat_map(|host| codex_desktop_cli_paths_for_host(Path::new(host)))
-        .find(|path| path.is_file())
+        .flat_map(|host| codex_desktop_cli_paths_for_host(Path::new(host)));
+    first_executable_cli_path(candidates)
+}
+
+fn first_executable_cli_path(
+    candidates: impl Iterator<Item = PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    let mut failure = None;
+    for path in candidates {
+        let metadata = match path.metadata() {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                failure = Some(format!(
+                    "读取 Codex Desktop CLI 信息失败 {}: {err}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+        #[cfg(unix)]
+        if metadata.permissions().mode() & 0o111 == 0 {
+            failure = Some(format!(
+                "Codex Desktop CLI 没有执行权限: {}",
+                path.display()
+            ));
+            continue;
+        }
+        return Ok(Some(path));
+    }
+    failure.map_or(Ok(None), Err)
 }
 
 #[cfg(windows)]
@@ -86,15 +126,26 @@ fn codex_desktop_cli_paths_for_host(desktop_executable: &Path) -> Vec<PathBuf> {
         .join("codex.exe")]
 }
 
-#[cfg(target_os = "macos")]
-fn codex_desktop_cli_paths_for_host(desktop_executable: &Path) -> Vec<PathBuf> {
+#[cfg(any(target_os = "macos", test))]
+fn macos_cli_candidates(hosts: &[String]) -> impl Iterator<Item = PathBuf> + '_ {
+    hosts
+        .iter()
+        .map(Path::new)
+        .filter(|host| {
+            host.file_name() == Some(MACOS_CODEX_DESKTOP_EXECUTABLE_NAME.as_ref()) && host.is_file()
+        })
+        .flat_map(macos_cli_paths_for_host)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_cli_paths_for_host(desktop_executable: &Path) -> Vec<PathBuf> {
     let resources_dir = desktop_executable
         .parent()
         .and_then(Path::parent)
         .unwrap_or_else(|| Path::new(""))
         .join("Resources");
-    // New macOS bundles ship a shell wrapper at codex-cli/bin/codex pointing at CodexCLI.app;
-    // select the real binary so single-file CLI caching keeps working.
+    // Run the binary in CodexCLI.app in place, bypassing the codex-cli/bin/codex wrapper.
+    // Earlier layouts of a current ChatGPT host can still ship Resources/codex.
     vec![
         resources_dir
             .join("codex-cli")
@@ -483,12 +534,74 @@ mod tests {
         let host = Path::new("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT");
 
         assert_eq!(
-            codex_desktop_cli_paths_for_host(host),
+            macos_cli_paths_for_host(host),
             vec![
                 PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"),
                 PathBuf::from("/Applications/ChatGPT.app/Contents/Resources/codex"),
             ]
         );
+    }
+
+    fn write_test_executable(path: &Path) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, []).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn macos_cli_ignores_legacy_user_bundle_with_or_without_a_current_system_host() {
+        let root =
+            std::env::temp_dir().join(format!("codex-switch-macos-hosts-{}", std::process::id()));
+        let user = root.join("home/Applications/Codex.app/Contents");
+        let system = root.join("Applications/Codex.app/Contents");
+        let old_host = user.join("MacOS/Codex");
+        let current_host = system.join("MacOS/ChatGPT");
+        let current_cli = system.join("Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
+        let hosts = [
+            old_host.to_string_lossy().into_owned(),
+            user.join("MacOS/ChatGPT").to_string_lossy().into_owned(),
+            current_host.to_string_lossy().into_owned(),
+        ];
+        write_test_executable(&old_host);
+        write_test_executable(&user.join("Resources/codex"));
+        write_test_executable(&current_cli);
+        assert_eq!(
+            first_executable_cli_path(macos_cli_candidates(&hosts)).unwrap(),
+            None
+        );
+
+        write_test_executable(&current_host);
+        assert_eq!(
+            first_executable_cli_path(macos_cli_candidates(&hosts)).unwrap(),
+            Some(current_cli)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_requires_execute_permission_and_checks_the_next_candidate() {
+        let root = std::env::temp_dir().join(format!(
+            "codex-switch-cli-permissions-{}",
+            std::process::id()
+        ));
+        let host = root.join("ChatGPT.app/Contents/MacOS/ChatGPT");
+        let hosts = [host.to_string_lossy().into_owned()];
+        let paths = macos_cli_paths_for_host(&host);
+        write_test_executable(&host);
+        for path in &paths {
+            write_test_executable(path);
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let error = first_executable_cli_path(macos_cli_candidates(&hosts)).unwrap_err();
+        assert!(error.contains("没有执行权限"), "{error}");
+        fs::set_permissions(&paths[1], fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            first_executable_cli_path(macos_cli_candidates(&hosts)).unwrap(),
+            Some(paths[1].clone())
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(target_os = "macos")]
@@ -511,13 +624,12 @@ mod tests {
             .join("codex");
         let hosts = vec![host.to_string_lossy().to_string()];
 
-        fs::create_dir_all(&resources).unwrap();
-        fs::write(&legacy_cli, []).unwrap();
-        assert_eq!(first_existing_cli_path(&hosts), Some(legacy_cli));
+        write_test_executable(&host);
+        write_test_executable(&legacy_cli);
+        assert_eq!(first_existing_cli_path(&hosts).unwrap(), Some(legacy_cli));
 
-        fs::create_dir_all(bundled_cli.parent().unwrap()).unwrap();
-        fs::write(&bundled_cli, []).unwrap();
-        assert_eq!(first_existing_cli_path(&hosts), Some(bundled_cli));
+        write_test_executable(&bundled_cli);
+        assert_eq!(first_existing_cli_path(&hosts).unwrap(), Some(bundled_cli));
 
         fs::remove_dir_all(root).unwrap();
     }

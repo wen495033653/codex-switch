@@ -385,7 +385,7 @@ fn cached_codex_desktop_cli() -> Result<PathBuf, String> {
 
 #[cfg(not(windows))]
 fn cached_codex_desktop_cli() -> Result<PathBuf, String> {
-    // macOS 上的 CodexCLI.app 带有 Hardened Runtime 签名，单文件复制脱离 app bundle 会被系统 SIGKILL。
+    // macOS 每次从当前 ChatGPT 宿主定位并原位执行 CLI，保留 app bundle 布局。
     codex_desktop_cli_source_path()
 }
 

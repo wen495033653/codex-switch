@@ -226,13 +226,15 @@ fn main() {
         ])
         .build(tauri::generate_context!())
         .expect("failed to build Codex Switch")
-        .run(|app_handle, event| {
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen { .. } = event {
-                focus_main_window(app_handle);
+        .run(|app_handle, event| match event {
+            tauri::RunEvent::ExitRequested { code: None, api, .. }
+                if !app_handle.state::<AppRuntime>().try_begin_quit("native") =>
+            {
+                api.prevent_exit();
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app_handle, event);
+            #[cfg(target_os = "macos")]
+            tauri::RunEvent::Reopen { .. } => focus_main_window(app_handle),
+            _ => {}
         });
 }
 
