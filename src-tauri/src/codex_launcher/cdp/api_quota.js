@@ -1,5 +1,6 @@
 (function locateRemoteControlQuota(source, url, configRef) {
   const id = "[A-Za-z_$][\\w$]*";
+  const call = `(?:\\(0,${id}\\.${id}\\)|${id}\\.${id})`;
   const configCondition = (read, data, action, host = '"local"') => `(() => {
     const state = globalThis.__codexSwitchApiQuotaState ??= { enabled: true, unlockCount: 0, hiddenBannerCount: 0, lastProvider: null, lastError: null };
     try {
@@ -69,8 +70,8 @@
       const bodyStart = source.lastIndexOf("function(", item.index);
       if (bodyStart < 0) return null;
       const body = source.slice(bodyStart, item.index);
-      const scope = new RegExp(`\\{hostId:(${id}),selectedModel:${id}\\}=${id},(${id})=(?:void 0===\\1|\\1===void 0)\\?"local":\\1,(${id})=\\(0,${id}\\.${id}\\)\\(${id}\\.${id}\\)`).exec(body);
-      const read = new RegExp(`${data}=\\(0,${id}\\.${id}\\)\\(${id}\\.${id}\\),`).exec(body);
+      const scope = new RegExp(`\\{hostId:(${id}),selectedModel:${id}\\}=${id},(${id})=(?:void 0===\\1|\\1===void 0)\\?"local":\\1,(${id})=${call}\\(${id}\\.${id}\\)`).exec(body);
+      const read = new RegExp(`${data}=${call}\\(${id}\\.${id}\\),`).exec(body);
       return scope && read ? { data, bodyStart, host: scope[2], store: scope[3], read } : null;
     }).filter(Boolean);
     if (results.length !== 1) throw new Error(`Remote quota Rspack banner model count=${results.length}; expected=1`);
@@ -122,9 +123,9 @@
           .map(relative => url.slice(0, url.lastIndexOf("/") + 1) + relative.slice(2)) });
   }
 
-  // Rspack async primary bundle (Codex 26.1120+)
+  // Rspack async primary bundle (Codex 26.1120+ / 26.1218+ direct calls)
   const rspackAtom = new RegExp(
-    `(${id})=\\(0,${id}\\.${id}\\)\\(${id}\\.${id},\\(\\{get:(${id})\\}\\)=>\\{let (${id})=\\2\\(${id}\\.${id}\\),(${id})=\\2\\(${id}\\.${id}\\)\\.data;if\\((?:"chatgpt"!==\\3\\.authMethod|\\3\\.authMethod!=="chatgpt"|\\3\\.authMethod!==\`chatgpt\`)`,
+    `(${id})=${call}\\(${id}\\.${id},\\(\\{get:(${id})\\}\\)=>\\{let (${id})=\\2\\(${id}\\.${id}\\),(${id})=\\2\\(${id}\\.${id}\\)\\.data;if\\((?:"chatgpt"!==\\3\\.authMethod|\\3\\.authMethod!=="chatgpt"|\\3\\.authMethod!==\`chatgpt\`)`,
     "g",
   );
   const atoms = [...source.matchAll(rspackAtom)];
@@ -138,7 +139,7 @@
 
   // Locate the saved-config module (["user-saved-config"]) and its exported descriptor atom.
   const cfgModRe = new RegExp(
-    `(${id}):\\(function\\(${id},${id},${id}\\)\\{[^{}]*?let ${id}=\\["user-saved-config"\\],(${id})=\\(0,${id}\\.${id}\\)\\(${id}\\.${id},\\(\\{cwd:${id}=null,hostId:${id}\\}`,
+    `(?:^|[,{])(${id})(?::\\(function)?\\(${id},${id},${id}\\)\\{[^{}]*?let ${id}=\\["user-saved-config"\\],(${id})=${call}\\(${id}\\.${id},\\(\\{cwd:${id}=null,hostId:${id}\\}`,
     "g",
   );
   const cfgMods = [...source.matchAll(cfgModRe)];
@@ -146,7 +147,10 @@
   const cfgModuleId = cfgMods[0][1];
   const cfgLocalVar = cfgMods[0][2];
   const cfgSlice = source.slice(cfgMods[0].index, cfgMods[0].index + 1600);
-  const cfgExportMatch = new RegExp(`(${id}):${cfgLocalVar}\\b`).exec(cfgSlice.slice(cfgSlice.indexOf(".d(")));
+  const exportIdx = cfgSlice.indexOf(".d(");
+  const cfgExportMatch = exportIdx >= 0
+    ? new RegExp(`(${id}):(?:\\(\\)\\s*=>\\s*)?${cfgLocalVar}\\b`).exec(cfgSlice.slice(exportIdx))
+    : null;
   if (!cfgExportMatch) throw new Error("API quota Rspack saved-config export key missing");
   const cfgExportKey = cfgExportMatch[1];
   const resolvedConfigRef = { moduleId: cfgModuleId, exportKey: cfgExportKey };
@@ -157,8 +161,9 @@
   for (const pageMatch of source.matchAll(/\)\.LocalConversationPage\b/g)) {
     const start = source.lastIndexOf("Promise.all([", pageMatch.index);
     if (start >= 0 && pageMatch.index - start < 8000) {
-      for (const eMatch of source.slice(start, pageMatch.index).matchAll(/\.e\((\d+)\)/g)) {
-        bannerChunkIds.add(Number(eMatch[1]));
+      for (const eMatch of source.slice(start, pageMatch.index).matchAll(/\.e\((\d+(?:e\d+)?)\)/gi)) {
+        const chunkId = Number(eMatch[1]);
+        if (Number.isInteger(chunkId)) bannerChunkIds.add(chunkId);
       }
     }
   }

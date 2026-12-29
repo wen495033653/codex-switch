@@ -129,6 +129,56 @@ test('Rspack bundle (Codex 26.1120+) locator identifies runtime, send gate, save
   assert.equal(vm.runInContext('I === null', ctx), true);
 });
 
+test('Rspack bundle (Codex 26.1218+ direct calls) locator identifies runtime, send gate, saved-config atom, scientific chunk IDs, and banner', () => {
+  const runtimeUrl = 'app://-/assets/348410.fixture.js';
+  const runtimeSrc = `var p=u;u.u=e=>"assets/async/"+e+"."+({647747:"fixture",663e3:"sci"})[e]+".js";var R=u.O(void 0,["883398"],()=>R=u("yCWC"));export{p as __webpack_require__};`;
+  const rtLoc = locate(runtimeSrc, runtimeUrl);
+  assert.equal(rtLoc.kind, 'rspack_runtime');
+  assert.equal(rtLoc.req, 'u');
+
+  const primaryUrl = 'app://-/assets/async/509236.fixture.js';
+  const primarySrc = [
+    `xImG:(function(e,t,n){var r=n("SZEK"),i=n("KQsa"),s=n("K9HU");let c=["user-saved-config"],d=i.O(s.u,({cwd:e=null,hostId:t},{get:n})=>({queryKey:[...c,t,e]}));n.d(t,{},{J:d,O:c})}),`,
+    `nbh6:(function(e,t,n){var r=n("KQsa"),i=n("tIwb"),a=n("K9HU"),c=n("jHP2");let d=r.u(a.u,({get:e})=>{let t=e(i.P),n=e(c.I).data;if("chatgpt"!==t.authMethod||n.rate_limit?.allowed!==!1)return!1;return!0});n.d(t,{},{U:d})}),`,
+    `lazy:(async()=>(await Promise.all([n.e(647747),n.e(663e3)]).then(()=>n("R9xA"))).LocalConversationPage)`,
+  ].join('\n');
+  const gateLoc = locate(primarySrc, primaryUrl);
+  assert.equal(gateLoc.kind, 'send_gate');
+  assert.equal(gateLoc.atom, 'd');
+  assert.equal(gateLoc.getter, 'e');
+  assert.equal(gateLoc.data, 'n');
+  assert.deepEqual(JSON.parse(JSON.stringify(gateLoc.configRef)), { moduleId: 'xImG', exportKey: 'J' });
+  assert.deepEqual(JSON.parse(JSON.stringify(gateLoc.bannerChunkIds)), [647747, 663000]);
+
+  const bannerRspackUrl = 'app://-/assets/async/647747.fixture.js';
+  const bannerRspackSrc = `let x=function(e){let u=(0,a.c)(39),{hostId:c,selectedModel:m}=e,p=void 0===c?"local":c,g=q.g(eo.u),I=q.y(eT.Q),C=q.y(n6.U),L=null;return{imageGenerationLimit:L,isUsageBannerEnabled:W,onDismissImageGenerationLimit:_,rateLimit:I,rateLimitWarningThreshold:B,sendBlocked:i}}(eA);`;
+  const banLoc = locate(bannerRspackSrc, bannerRspackUrl, gateLoc.configRef);
+  assert.equal(banLoc.kind, 'official_quota_banner');
+  assert.equal(banLoc.data, 'I');
+  assert.equal(banLoc.store, 'g');
+  assert.equal(banLoc.host, 'p');
+
+  const shared = Object.freeze({ rate_limit: Object.freeze({ allowed: false, limit_reached: true }) });
+  const cfgAtom = {};
+  const ctx = vm.createContext({ config: mixedConfig(), shared });
+  ctx.__codexSwitchWebpackRequire = id => (id === 'xImG' ? { J: cfgAtom } : {});
+  vm.runInContext('const e = atom => (atom === __codexSwitchWebpackRequire("xImG").J ? { data: config } : null); let n = shared;', ctx);
+  assert.equal(vm.runInContext(gateLoc.condition, ctx), false);
+  assert.equal(vm.runInContext('n.rate_limit.allowed', ctx), true);
+  assert.equal(shared.rate_limit.allowed, false);
+
+  vm.runInContext('const g = { get: atom => (atom === __codexSwitchWebpackRequire("xImG").J ? { data: config } : null) }; const p = "local"; let I = shared;', ctx);
+  assert.equal(vm.runInContext(banLoc.condition, ctx), false);
+  assert.equal(vm.runInContext('I === null', ctx), true);
+
+  // Shorthand module method + arrow-getter export also resolve cleanly.
+  const shorthandSrc = primarySrc.replace(
+    'xImG:(function(e,t,n){',
+    '{xImG(e,t,n){',
+  ).replace('{J:d,O:c}', '{J:()=>d,O:()=>c}');
+  assert.deepEqual(JSON.parse(JSON.stringify(locate(shorthandSrc, primaryUrl).configRef)), { moduleId: 'xImG', exportKey: 'J' });
+});
+
 function exitResult(child) {
   return new Promise((resolve, reject) => {
     child.once('error', reject);

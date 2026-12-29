@@ -532,14 +532,10 @@ impl Runtime {
             let source = source["result"]["scriptSource"]
                 .as_str()
                 .ok_or_else(|| "API quota bundle scriptSource 缺失".to_string())?;
-            let is_rspack_runtime = !is_legacy_primary
-                && !is_legacy_banner
-                && source.contains("as __webpack_require__")
-                && source.contains("assets/async/");
-            let is_rspack_primary = !is_legacy_primary
-                && !is_legacy_banner
-                && source.contains("rate_limit?.allowed!==!1")
-                && source.contains("user-saved-config");
+            let is_rspack_runtime =
+                !is_legacy_primary && !is_legacy_banner && is_rspack_runtime_script(url, source);
+            let is_rspack_primary =
+                !is_legacy_primary && !is_legacy_banner && is_rspack_primary_script(source);
             let is_rspack_banner = !is_legacy_primary
                 && !is_legacy_banner
                 && source.contains("isUsageBannerEnabled:")
@@ -762,6 +758,18 @@ impl Runtime {
         }
         Ok(())
     }
+}
+
+fn is_rspack_runtime_script(url: &str, source: &str) -> bool {
+    !url.contains("/assets/async/")
+        && source.contains("as __webpack_require__")
+        && source.contains("assets/async/")
+}
+
+fn is_rspack_primary_script(source: &str) -> bool {
+    source.contains("rate_limit?.allowed!==!1")
+        && source.contains("user-saved-config")
+        && source.contains("LocalConversationPage")
 }
 
 fn rpc_deadline(deadline: Instant) -> Instant {
@@ -1029,6 +1037,27 @@ mod tests {
     #[test]
     fn navigation_does_not_retry_an_unrelated_rpc_error() {
         context_protocol_case("unrelated_rpc_error");
+    }
+
+    #[test]
+    fn rspack_script_prefilters_reject_subruntimes_and_non_primary_chunks() {
+        let runtime_src = r#"u.u=e=>"assets/async/"+e+".js";export{p as __webpack_require__};"#;
+        assert!(is_rspack_runtime_script(
+            "app://-/assets/348410.b2dfa1a12d.js",
+            runtime_src
+        ));
+        assert!(!is_rspack_runtime_script(
+            "app://-/assets/async/202543.382de36ea5.js",
+            runtime_src
+        ));
+
+        let non_primary_shell =
+            r#"t?.rate_limit?.allowed!==!1;x.invalidateQueries({queryKey:["user-saved-config"]});"#;
+        assert!(!is_rspack_primary_script(non_primary_shell));
+
+        let primary_bundle =
+            r#"n.rate_limit?.allowed!==!1;let c=["user-saved-config"];LocalConversationPage"#;
+        assert!(is_rspack_primary_script(primary_bundle));
     }
 
     // Node has V8 Debugger but not Page.reload. This explicit test adapter recompiles
