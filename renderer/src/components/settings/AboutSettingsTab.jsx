@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { useBackdropClose } from '../../hooks/useBackdropClose';
 import { useI18n } from '../../i18n';
 
 const SUPPORT_QR_CODES = [
@@ -91,9 +92,10 @@ export default function AboutSettingsTab({
 
 function SupportDialog({ onClose }) {
     const { t } = useI18n();
+    const backdropHandlers = useBackdropClose(onClose);
 
     return (
-        <div className="modal-overlay" onClick={e => e.target === e.currentTarget && onClose()}>
+        <div className="modal-overlay" {...backdropHandlers}>
             <div className="modal-content support-dialog" role="dialog" aria-modal="true" aria-labelledby="support-dialog-title">
                 <div className="support-dialog-icon" aria-hidden="true">
                     <svg viewBox="0 0 24 24" role="img">

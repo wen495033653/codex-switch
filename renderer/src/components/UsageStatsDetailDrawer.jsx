@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { useBackdropClose } from '../hooks/useBackdropClose';
 import { useI18n } from '../i18n';
 import {
   UNPRICED_REASON_LABELS,
@@ -208,10 +209,12 @@ export default function UsageStatsDetailDrawer({ detail, stats, onClose, onOpenB
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  const backdropHandlers = useBackdropClose(onClose);
+
   if (!isOpen) return null;
 
   return (
-    <div className="usage-detail-overlay" onClick={event => event.target === event.currentTarget && onClose()}>
+    <div className="usage-detail-overlay" {...backdropHandlers}>
       <aside className="usage-detail-drawer" role="dialog" aria-modal="true" aria-labelledby="usage-detail-title">
         <div className="usage-detail-head">
           <div className="usage-detail-title-stack">

@@ -1,4 +1,5 @@
 import { useEffect } from 'react';
+import { useBackdropClose } from '../../hooks/useBackdropClose';
 import { useI18n } from '../../i18n';
 import { UNPRICED_REASON_LABELS, formatExactTokens } from '../../utils/usageStatsFormat';
 import {
@@ -48,6 +49,8 @@ export default function BillDetailDrawer({ ownerName, record, onClose, onOpenSes
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [isOpen, onClose]);
 
+  const backdropHandlers = useBackdropClose(onClose);
+
   if (!record) return null;
 
   const priced = isPriced(record);
@@ -57,7 +60,7 @@ export default function BillDetailDrawer({ ownerName, record, onClose, onOpenSes
     : `${t('未定价')} · ${t(UNPRICED_REASON_LABELS[record.price_label] || '缺少价格')}`;
 
   return (
-    <div className="usage-detail-overlay" onClick={event => event.target === event.currentTarget && onClose()}>
+    <div className="usage-detail-overlay" {...backdropHandlers}>
       <aside className="usage-detail-drawer usage-bill-drawer" role="dialog" aria-modal="true" aria-labelledby="usage-bill-title">
         <div className="usage-detail-head">
           <div className="usage-detail-title-stack">

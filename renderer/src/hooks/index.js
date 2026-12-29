@@ -5,6 +5,7 @@ export { useAppBootstrap } from './useAppBootstrap';
 export { useApiModeDraft } from './useApiModeDraft';
 export { useAsyncPolling } from './useAsyncPolling';
 export { useApiProfilePagination } from './useApiProfilePagination';
+export { useBackdropClose } from './useBackdropClose';
 export { useCodexAppInstances } from './useCodexAppInstances';
 export { useCodexComputerUseDocs } from './useCodexComputerUseDocs';
 export { useCodexProcessStatus } from './useCodexProcessStatus';
