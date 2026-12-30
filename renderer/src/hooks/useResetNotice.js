@@ -30,14 +30,18 @@ export function useResetNotice(toastError) {
     };
   }, []);
 
-  async function openResetDetails() {
+  async function openResetSite(fromBackup) {
     try {
-      const origin = notice.fromBackup ? GPT_POOL_URL : 'https://www.gpt-pool.com';
+      const origin = fromBackup ? GPT_POOL_URL : 'https://www.gpt-pool.com';
       await window.api.openExternalUrl(`${origin}/resets/`);
     } catch (error) {
       toastError(error, '打开重置公告失败');
     }
   }
 
-  return { plan: notice?.upcoming, openResetDetails };
+  return {
+    plan: notice?.upcoming,
+    openResetDetails: () => openResetSite(notice?.fromBackup),
+    openResetWebsite: () => openResetSite(false)
+  };
 }

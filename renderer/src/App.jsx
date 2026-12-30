@@ -582,7 +582,8 @@ function MainApp() {
             openDataDir,
             openRepository,
             handleCheckUpdate,
-            onOpenGptPool: openGptPoolLanding
+            onOpenGptPool: openGptPoolLanding,
+            onOpenResetWebsite: resetNotice.openResetWebsite
           }}
           codexPageProps={{
             accounts: store.accounts,

@@ -499,6 +499,8 @@ const EN_TRANSLATIONS = {
   '查看代码': 'View code',
   '中转站': 'API relay',
   '访问站点': 'Visit site',
+  '重置网站': 'Reset tracker',
+  '查看重置': 'View resets',
   '赞助支持': 'Support the project',
   '支持作者': 'Support the author',
   '应用名称': 'Application',

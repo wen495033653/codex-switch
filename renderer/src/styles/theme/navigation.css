@@ -11,6 +11,10 @@ html[data-theme="light"] .settings-about-card-icon.github {
   background: rgba(37, 99, 235, 0.08);
 }
 
+html[data-theme="light"] .settings-about-card-icon.reset {
+  color: #6d28d9;
+}
+
 html[data-theme="light"] .settings-about-card-icon.author {
   color: #b45309;
   background: rgba(245, 158, 11, 0.12);

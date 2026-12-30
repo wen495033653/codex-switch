@@ -18,6 +18,7 @@ export default function AboutSettingsTab({
     checkingUpdate,
     handleCheckUpdate,
     onOpenGptPool,
+    onOpenResetWebsite,
     openRepository
 }) {
     const [supportVisible, setSupportVisible] = useState(false);
@@ -54,6 +55,16 @@ export default function AboutSettingsTab({
                     </span>
                     <span className="settings-about-card-kicker">{t('中转站')}</span>
                     <span className="settings-about-card-title">{t('访问站点')}</span>
+                </button>
+
+                <button type="button" className="settings-about-card" onClick={onOpenResetWebsite}>
+                    <span className="settings-about-card-icon reset" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" role="img">
+                            <path d="M2 12h5l3-8 4 16 3-8h5" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                        </svg>
+                    </span>
+                    <span className="settings-about-card-kicker">{t('重置网站')}</span>
+                    <span className="settings-about-card-title">{t('查看重置')} <span aria-hidden="true">↗</span></span>
                 </button>
 
                 <button type="button" className="settings-about-card" onClick={() => setSupportVisible(true)}>

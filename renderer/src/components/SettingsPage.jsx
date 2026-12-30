@@ -17,7 +17,8 @@ export default function SettingsPage({
     openDataDir,
     openRepository,
     handleCheckUpdate,
-    onOpenGptPool
+    onOpenGptPool,
+    onOpenResetWebsite
 }) {
     const { t } = useI18n();
     const activeSettingsTab = SETTINGS_TABS.some(tab => tab.key === settingsTab)
@@ -67,6 +68,7 @@ export default function SettingsPage({
                             checkingUpdate={checkingUpdate}
                             handleCheckUpdate={handleCheckUpdate}
                             onOpenGptPool={onOpenGptPool}
+                            onOpenResetWebsite={onOpenResetWebsite}
                             openRepository={openRepository}
                         />
                     )}
