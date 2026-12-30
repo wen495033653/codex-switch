@@ -25,6 +25,7 @@ import {
   useModeSwitching,
   useRefreshAllFlow,
   useRefreshTokenModal,
+  useResetNotice,
   useSettingsActions,
   useToast,
   useUpdateFlow
@@ -99,6 +100,7 @@ function MainApp() {
   const [storedLanguagePreference] = useState(getStoredLanguagePreference);
   const devDiagnostics = useDevDiagnostics({ enabled: IS_DEV_BUILD });
   const { message, toast, toastError } = useToast();
+  const resetNotice = useResetNotice(toastError);
   const {
     codexAppInstanceStatus,
     openCodexAppInstance,
@@ -647,6 +649,7 @@ function MainApp() {
           }}
           accountsPageProps={{
             accountGridRef,
+            resetNotice,
             counts,
             currentAccountId,
             currentItems,

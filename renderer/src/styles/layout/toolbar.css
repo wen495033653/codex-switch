@@ -1,3 +1,40 @@
+.account-reset-notice {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--success) 25%, transparent);
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--success) 7%, var(--surface-panel));
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.account-reset-notice:hover {
+  border-color: var(--success);
+}
+
+.account-reset-notice svg {
+  width: 17px;
+  height: 17px;
+  color: var(--success);
+}
+
+.account-reset-notice small {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.account-reset-details {
+  margin-left: auto;
+  color: var(--success);
+  font-weight: 600;
+}
+
 .toolbar {
   display: flex;
   justify-content: space-between;

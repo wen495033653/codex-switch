@@ -33,10 +33,11 @@ sysinfo = { version = "0.39.6", default-features = false, features = ["system"] 
 tauri = { version = "2.11.5", features = ["protocol-asset", "image-png", "tray-icon"] }
 tauri-plugin-autostart = "2.5.1"
 tauri-plugin-dialog = "2.7.2"
+tauri-plugin-notification = "2.4.0"
 tauri-plugin-opener = "2.5.4"
 tauri-plugin-single-instance = "2.4.3"
 tauri-plugin-updater = "2.10.1"
-time = { version = "0.3.55", features = ["formatting", "local-offset", "parsing"] }
+time = { version = "0.3.55", features = ["formatting", "local-offset", "parsing", "serde"] }
 toml_edit = "0.25.15"
 url = "2.5.8"
 zstd = { version = "0.13.3", default-features = false }

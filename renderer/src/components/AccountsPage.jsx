@@ -6,6 +6,7 @@ import { useSubscriptionModels } from '../hooks';
 import { DEFAULT_API_TEST_MODEL } from '../utils/apiPrecheck';
 import { getAccountId } from '../utils/auth';
 import { runningIntelligenceProgress } from '../utils/intelligenceTests';
+import { resetSchedule } from '../utils/resetNotice';
 import { useI18n } from '../i18n';
 
 export default function AccountsPage({
@@ -33,6 +34,7 @@ export default function AccountsPage({
     page,
     pageSize,
     refreshAllStatus,
+    resetNotice,
     refreshingAccountIds,
     search,
     startIdx,
@@ -57,6 +59,17 @@ export default function AccountsPage({
 
     return (
         <>
+            {resetNotice.plan && (
+                <button className="account-reset-notice" type="button" onClick={resetNotice.openResetDetails}>
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                        <path d="M18 9a6 6 0 0 0-12 0c0 6-2.5 6-2.5 8h17C20.5 15 18 15 18 9ZM10 20a2.5 2.5 0 0 0 4 0" />
+                    </svg>
+                    <strong>{t('Codex 额度重置')}</strong>
+                    <span>{resetSchedule(resetNotice.plan, t)}</span>
+                    {(resetNotice.plan.deadline || resetNotice.plan.windowEnd) && <small>{t('北京时间')}</small>}
+                    <span className="account-reset-details">{t('查看详情')} <span aria-hidden="true">↗</span></span>
+                </button>
+            )}
             <div className="toolbar account-toolbar">
                 <div className="account-toolbar-row">
                     <div className="search-wrapper">

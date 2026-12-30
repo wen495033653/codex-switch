@@ -38,6 +38,7 @@ const COMMAND_BINDINGS = {
   getDataDir: ['get_data_dir'],
   openDataDir: ['open_data_dir'],
   getMainWindowActivity: ['get_main_window_activity'],
+  getResetNotice: ['get_reset_notice'],
   openDevLogWindow: ['open_dev_log_window'],
   hideDevLogWindow: ['hide_dev_log_window'],
   getRefreshAllStatus: ['get_refresh_all_status'],
@@ -150,6 +151,7 @@ const EVENT_BINDINGS = {
   onRefreshAllStatus: 'refresh-all-status',
   onUpdateStatus: 'update-status',
   onMainWindowActivity: 'main-window-activity',
+  onResetNotice: 'reset-notice',
   onDevLog: 'dev-log'
 };
 

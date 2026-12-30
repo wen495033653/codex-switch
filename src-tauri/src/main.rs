@@ -25,6 +25,7 @@ mod oauth_flow;
 mod paths;
 mod proxy_config;
 mod quota;
+mod reset_notice;
 mod session_manager;
 mod settings;
 mod time_util;
@@ -51,6 +52,7 @@ fn main() {
 
     tauri::Builder::default()
         .manage(AppRuntime::default())
+        .manage(reset_notice::ResetNotice::default())
         .manage(Arc::new(OAuthRuntime::default()))
         .manage(Arc::new(RefreshAllRuntime::default()))
         .manage(Arc::new(UpdateRuntime::default()))
@@ -65,6 +67,7 @@ fn main() {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .setup(move |app| {
@@ -151,6 +154,7 @@ fn main() {
                 }
             }
             usage_stats::start_usage_stats_auto_refresher();
+            reset_notice::start(app.handle().clone());
             start_account_token_auto_refresher(app.handle().clone());
             start_active_quota_auto_refresher(app.handle().clone());
             start_background_quota_auto_refresher(
@@ -172,6 +176,7 @@ fn main() {
             desktop::open_dev_log_window,
             desktop::hide_dev_log_window,
             commands::quota::get_refresh_all_status,
+            reset_notice::get_reset_notice,
             commands::general::get_settings,
             commands::general::update_settings,
             commands::general::set_codex_model_instructions_enabled,
