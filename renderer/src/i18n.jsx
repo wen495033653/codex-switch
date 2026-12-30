@@ -36,6 +36,8 @@ const EN_TRANSLATIONS = {
   '暂无日志': 'No logs',
   '搜索账号...': 'Search accounts...',
   'Codex 额度重置': 'Codex quota reset',
+  '关闭本次预告': 'Dismiss this announcement',
+  '保存预告关闭状态失败': 'Failed to save the dismissed announcement',
   '预计 {time} 前': 'Expected by {time}',
   '预计 {time} 左右': 'Expected around {time}',
   '预计 {time}': 'Expected at {time}',

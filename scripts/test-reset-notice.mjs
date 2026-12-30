@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { resetNoticeExpiry, resetSchedule } from '../renderer/src/utils/resetNotice.js';
+import { isResetDismissed, resetNoticeExpiry, resetSchedule } from '../renderer/src/utils/resetNotice.js';
 
 function t(text, values) {
   return text.replace(/\{(\w+)\}/g, (_, key) => values[key]);
 }
+
+test('a dismissed reset stays hidden across source changes until a newer post arrives', () => {
+  const dismissed = { time: '2026-12-29T00:58:05Z', url: 'https://example.com/post/1' };
+  const updated = { time: '2026-12-29T00:58:06Z', url: dismissed.url, deadline: '2026-12-30T02:00:00Z' };
+  assert.equal(isResetDismissed(updated, null), false);
+  assert.equal(isResetDismissed(updated, dismissed), true);
+  assert.equal(isResetDismissed({ time: '2026-12-29T08:58:05+08:00' }, dismissed), true);
+  assert.equal(isResetDismissed({ time: '2026-12-28T23:03:00Z' }, dismissed), true);
+  assert.equal(isResetDismissed({ time: '2026-12-30T08:00:00Z', url: 'https://example.com/post/2' }, dismissed), false);
+});
 
 test('an announcement expires at the reset deadline or after two missed checks', () => {
   const checkedAt = '2026-12-28T23:55:00Z';

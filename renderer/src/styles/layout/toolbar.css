@@ -2,25 +2,58 @@
   flex: none;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 10px 14px;
+  padding-right: 6px;
   border: 1px solid color-mix(in srgb, var(--success) 25%, transparent);
   border-radius: 10px;
   background: color-mix(in srgb, var(--success) 7%, var(--surface-panel));
   color: var(--text-primary);
-  font: inherit;
   font-size: 13px;
   font-variant-numeric: tabular-nums;
+}
+
+.account-reset-link,
+.account-reset-close {
+  display: flex;
+  align-items: center;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
   cursor: pointer;
 }
 
-.account-reset-notice:hover {
+.account-reset-link {
+  flex: 1;
+  gap: 10px;
+  padding: 10px 14px;
+  border-radius: 9px;
+}
+
+.account-reset-close {
+  padding: 7px;
+  border-radius: 7px;
+  color: var(--text-secondary);
+}
+
+.account-reset-close:hover {
+  color: var(--text-primary);
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+
+.account-reset-notice button:focus-visible {
+  outline: 2px solid var(--success);
+}
+
+.account-reset-notice:has(.account-reset-link:hover) {
   border-color: var(--success);
 }
 
 .account-reset-notice svg {
   width: 17px;
   height: 17px;
+}
+
+.account-reset-link svg {
   color: var(--success);
 }
 

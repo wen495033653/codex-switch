@@ -1,5 +1,12 @@
 const FRESH_MS = 10 * 60 * 1000;
 
+// Match the desktop notification receipt even when a source returns an older post.
+export function isResetDismissed(plan, dismissed) {
+  if (!plan || !dismissed) return false;
+  return Date.parse(plan.time) <= Date.parse(dismissed.time)
+    || Boolean(plan.url && plan.url === dismissed.url);
+}
+
 export function resetNoticeExpiry(snapshot) {
   const plan = snapshot?.upcoming;
   if (!plan) return 0;
