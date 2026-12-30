@@ -12,7 +12,8 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_notification::NotificationExt;
 use time::{OffsetDateTime, UtcOffset};
 
-const ENDPOINT: &str = "https://gpt-pool.com/resets/codex.json";
+const PRIMARY: &str = "https://www.gpt-pool.com/resets/codex.json";
+const BACKUP: &str = "https://gpt-pool.com/resets/codex.json";
 const INTERVAL: Duration = Duration::from_secs(300);
 const RECEIPT: &str = "reset-notice.json";
 
@@ -25,6 +26,8 @@ pub(crate) struct Snapshot {
     #[serde(with = "time::serde::rfc3339")]
     checked_at: OffsetDateTime,
     upcoming: Option<Plan>,
+    #[serde(skip_deserializing)]
+    from_backup: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -51,11 +54,11 @@ pub(crate) fn get_reset_notice(state: State<'_, ResetNotice>) -> Result<Option<S
         .map_err(|err| err.to_string())
 }
 
-fn fetch() -> Result<Snapshot, String> {
+fn fetch_endpoint(url: &str) -> Result<Snapshot, String> {
     let response = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(12))
         .build()
-        .and_then(|client| client.get(ENDPOINT).send())
+        .and_then(|client| client.get(url).send())
         .map_err(|err| format!("{err:?}"))?;
     let status = response.status();
     let body = response.text().map_err(|err| err.to_string())?;
@@ -66,9 +69,37 @@ fn fetch() -> Result<Snapshot, String> {
         .map_err(|err| format!("HTTP {status}: {err}: {}", truncate_for_log(&body, 300)))
 }
 
+fn fetch_with(
+    mut request: impl FnMut(&str) -> Result<Snapshot, String>,
+) -> Result<Snapshot, String> {
+    let mut fresh = |url| {
+        let snapshot = request(url)?;
+        if snapshot.is_stale(OffsetDateTime::now_utc()) {
+            return Err(format!("重置快照已过期，检查时间 {}", snapshot.checked_at));
+        }
+        Ok(snapshot)
+    };
+    let primary_error = match fresh(PRIMARY) {
+        Ok(snapshot) => return Ok(snapshot),
+        Err(err) => err,
+    };
+    log_event_once(
+        "reset_notice_primary_error",
+        json!({"url": PRIMARY, "error": primary_error, "handling": "try_backup"}),
+    );
+    let mut snapshot =
+        fresh(BACKUP).map_err(|err| format!("{PRIMARY}: {primary_error}, {BACKUP}: {err}"))?;
+    snapshot.from_backup = true;
+    Ok(snapshot)
+}
+
 impl Snapshot {
+    fn is_stale(&self, now: OffsetDateTime) -> bool {
+        now - self.checked_at >= INTERVAL * 2
+    }
+
     fn active_plan(&self, now: OffsetDateTime) -> Option<&Plan> {
-        if now - self.checked_at >= INTERVAL * 2 {
+        if self.is_stale(now) {
             return None;
         }
         self.upcoming.as_ref().filter(|plan| {
@@ -155,7 +186,7 @@ impl Plan {
 }
 
 fn poll(app: &AppHandle) -> Result<(), String> {
-    let snapshot = fetch()?;
+    let snapshot = fetch_with(fetch_endpoint)?;
     *app.state::<ResetNotice>()
         .0
         .lock()
@@ -230,15 +261,51 @@ mod tests {
     }
 
     #[test]
+    fn stale_primary_uses_backup_then_rechecks_primary_even_without_an_announcement() {
+        let fresh: Snapshot = serde_json::from_value(json!({
+            "checkedAt": crate::time_util::now_string(),
+            "upcoming": null,
+            "fromBackup": true
+        }))
+        .unwrap();
+        let mut stale = fresh.clone();
+        stale.checked_at -= INTERVAL * 2;
+        let mut responses = [stale, fresh.clone(), fresh].into_iter();
+        let mut calls = Vec::new();
+        let mut request = |url: &str| {
+            calls.push(url.to_owned());
+            Ok(responses.next().unwrap())
+        };
+        assert!(fetch_with(&mut request).unwrap().from_backup);
+        assert!(!fetch_with(request).unwrap().from_backup);
+        assert_eq!(calls, [PRIMARY, BACKUP, PRIMARY]);
+    }
+
+    #[test]
+    fn both_failures_are_reported() {
+        let result = fetch_with(|url| {
+            Err(if url == PRIMARY {
+                "timeout"
+            } else {
+                "HTTP 503"
+            }
+            .into())
+        });
+        let error = result.err().unwrap();
+        assert!(error.contains("timeout") && error.contains("HTTP 503"));
+    }
+
+    #[test]
     #[ignore = "requires the live public reset feed"]
     fn live_feed_is_current() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let snapshot = fetch().unwrap();
+        let snapshot = fetch_with(fetch_endpoint).unwrap();
         println!(
-            "checked_at={} upcoming={}",
+            "checked_at={} upcoming={} fromBackup={}",
             snapshot.checked_at,
-            snapshot.upcoming.is_some()
+            snapshot.upcoming.is_some(),
+            snapshot.from_backup
         );
-        assert!(OffsetDateTime::now_utc() - snapshot.checked_at < INTERVAL * 2);
+        assert!(!snapshot.is_stale(OffsetDateTime::now_utc()));
     }
 }

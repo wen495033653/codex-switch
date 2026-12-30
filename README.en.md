@@ -20,7 +20,7 @@ Download the latest version from [GitHub Releases](https://github.com/wen4950336
 - **Codex proxy** lets the default Codex app, Chrome extension and Computer Use share a local HTTP/HTTPS proxy. While running, Codex Switch restores missing tool proxy settings after updates and preserves custom proxies. Badges reflect saved settings. Running tools may require a Codex restart.
 - **Also**: in-app updates, light and dark themes, Chinese and English UI, start at login, a support entry.
 
-**Quota reset alerts**  While running, the app checks [public announcements](https://gpt-pool.com/resets/) every five minutes. When Codex announces an extra reset, the Accounts page shows the expected time in Beijing time and the app sends one desktop notification per announcement. Your account may refresh at a different time.
+**Quota reset alerts**  While running, the app checks [public announcements](https://www.gpt-pool.com/resets/) every five minutes. If the request fails or the data is stale, it checks the [backup feed](https://gpt-pool.com/resets/) once. This applies only to announcements and leaves API requests unchanged. When Codex announces an extra reset, the Accounts page shows the expected time in Beijing time and the app sends one desktop notification per announcement. Your account may refresh at a different time.
 
 All account data and settings stay on your device. The announcement check sends no account details.
 

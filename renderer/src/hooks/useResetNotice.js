@@ -3,7 +3,7 @@ import { GPT_POOL_URL } from '../utils/appState';
 import { resetNoticeExpiry } from '../utils/resetNotice';
 
 export function useResetNotice(toastError) {
-  const [plan, setPlan] = useState(null);
+  const [notice, setNotice] = useState(null);
 
   useEffect(() => {
     if (!window.api?.isTauriRuntime) return;
@@ -13,8 +13,8 @@ export function useResetNotice(toastError) {
     function apply(snapshot) {
       clearTimeout(timer);
       const remaining = resetNoticeExpiry(snapshot) - Date.now();
-      setPlan(remaining > 0 ? snapshot.upcoming : null);
-      if (remaining > 0) timer = setTimeout(() => setPlan(null), remaining);
+      setNotice(remaining > 0 ? snapshot : null);
+      if (remaining > 0) timer = setTimeout(() => setNotice(null), remaining);
     }
     const unsubscribe = window.api.onResetNotice(snapshot => {
       updated = true;
@@ -32,11 +32,12 @@ export function useResetNotice(toastError) {
 
   async function openResetDetails() {
     try {
-      await window.api.openExternalUrl(`${GPT_POOL_URL}/resets/`);
+      const origin = notice.fromBackup ? GPT_POOL_URL : 'https://www.gpt-pool.com';
+      await window.api.openExternalUrl(`${origin}/resets/`);
     } catch (error) {
       toastError(error, '打开重置公告失败');
     }
   }
 
-  return { plan, openResetDetails };
+  return { plan: notice?.upcoming, openResetDetails };
 }
