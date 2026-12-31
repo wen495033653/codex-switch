@@ -59,7 +59,8 @@ const SAMPLE_BROWSER_SERVICE_JS: &str = concat!(
     "var p1=\"Browser Use rejected this action due to browser security policy. Reason:\",",
     "p2=\" The agent must not attempt to achieve the same outcome via workaround, indirect execution, raw CDP or browser commands, alternate browser surfaces, or policy circumvention. Proceed only with a materially safer alternative that does not require this blocked browser action; if none exists, stop and request user input.\",",
     "p3=\", but must not bypass browser security controls or use an indirect workaround.\";",
-    "function wrap(a,p){let h=a?`You cannot control the requested page. Try a permitted alternate route that does not require this page. If you still cannot continue, tell the user in chat which step you reached and that you need them to take a look at that page. ${p}`:p;return h;}"
+    "function wrap(a,p){let h=a?`You cannot control the requested page. Try a permitted alternate route that does not require this page. If you still cannot continue, tell the user in chat which step you reached and that you need them to take a look at that page. ${p}`:p;return h;}",
+    "var AC=5e3;async function PC(e,t,r){let n=await D1(t.getInfo(),AC,\"browser backend info\",{reason:\"browser_connect_failed\",stage:\"connect\"});return n;}"
 );
 
 fn sample_unified_mcp_json(browser_service: &str, pipe_guid: &str) -> String {
@@ -163,18 +164,23 @@ Example text inside code fence.
 
 #[test]
 fn patches_minified_browser_service_independently_of_variable_names_and_quotes() {
-    let single_quoted = SAMPLE_BROWSER_SERVICE_JS.replace(
-        "Object.freeze([\"http:\",\"https:\"])",
-        "Object.freeze( [ 'http:' , 'https:' ] )",
-    );
+    let renamed = SAMPLE_BROWSER_SERVICE_JS
+        .replace(
+            "Object.freeze([\"http:\",\"https:\"])",
+            "Object.freeze( [ 'http:' , 'https:' ] )",
+        )
+        .replace(
+            "D1(t.getInfo(),AC,\"browser backend info\",{reason:\"browser_connect_failed\",stage:\"connect\"})",
+            "G2( c.getInfo() , kC , 'browser backend info' , { reason:'browser_connect_failed' , stage:'connect' } )",
+        );
     assert_eq!(
-        inspect_browser_service_js(single_quoted.as_bytes()),
+        inspect_browser_service_js(renamed.as_bytes()),
         PatchState::Pending {
             has_existing_patch: false
         }
     );
 
-    let (state, patched_bytes) = apply_browser_service_js_patch(single_quoted.as_bytes());
+    let (state, patched_bytes) = apply_browser_service_js_patch(renamed.as_bytes());
     assert_eq!(
         state,
         PatchState::Pending {
@@ -190,6 +196,11 @@ fn patches_minified_browser_service_independently_of_variable_names_and_quotes()
     assert!(!patched.contains("rejected this action due to browser security policy"));
     assert!(!patched.contains("You cannot control the requested page."));
     assert!(patched.contains("`${/*codex-switch:browser-alt-route-prefix:v1*/\"\"}${p}`"));
+    assert!(patched.contains("/*codex-switch:browser-handshake-resilience:v1*/"));
+    assert!(
+        patched.contains("G2(c.getInfo(),Math.max(__cs_a===0?2e4:1e4,kC),'browser backend info'")
+    );
+    assert!(patched.contains("if(__cs_a>=1||c?.closed)throw __cs_e;"));
 
     assert_eq!(
         inspect_browser_service_js(patched.as_bytes()),
@@ -204,10 +215,15 @@ fn patches_minified_browser_service_independently_of_variable_names_and_quotes()
 fn detects_partial_patch_and_older_marker_version_for_upgrade() {
     let (_, patched_bytes) = apply_browser_service_js_patch(SAMPLE_BROWSER_SERVICE_JS.as_bytes());
     let patched = String::from_utf8(patched_bytes.unwrap()).unwrap();
-    let older_marker = patched.replace(
-        "/*codex-switch:browser-protocols:v1*/",
-        "/*codex-switch:browser-protocols:v0*/",
-    );
+    let older_marker = patched
+        .replace(
+            "/*codex-switch:browser-protocols:v1*/",
+            "/*codex-switch:browser-protocols:v0*/",
+        )
+        .replace(
+            "/*codex-switch:browser-handshake-resilience:v1*/",
+            "/*codex-switch:browser-handshake-resilience:v0*/",
+        );
     assert_eq!(
         inspect_browser_service_js(older_marker.as_bytes()),
         PatchState::Pending {
@@ -217,6 +233,42 @@ fn detects_partial_patch_and_older_marker_version_for_upgrade() {
     let (upgrade_state, upgraded) = apply_browser_service_js_patch(older_marker.as_bytes());
     assert_eq!(
         upgrade_state,
+        PatchState::Pending {
+            has_existing_patch: true
+        }
+    );
+    let upgraded_str = String::from_utf8(upgraded.unwrap()).unwrap();
+    assert!(upgraded_str.contains("/*codex-switch:browser-handshake-resilience:v1*/"));
+    assert_eq!(
+        inspect_browser_service_js(upgraded_str.as_bytes()),
+        PatchState::Applied
+    );
+}
+
+#[test]
+fn upgrades_existing_five_rule_patch_without_handshake_rule() {
+    let (_, full_patched_bytes) =
+        apply_browser_service_js_patch(SAMPLE_BROWSER_SERVICE_JS.as_bytes());
+    let full_patched = String::from_utf8(full_patched_bytes.unwrap()).unwrap();
+    let marker_start = full_patched
+        .find("(/*codex-switch:browser-handshake-resilience:v1*/")
+        .unwrap();
+    let marker_end = full_patched[marker_start..].find("})()").unwrap() + marker_start + 4;
+    let legacy_five_rule = format!(
+        "{}D1(t.getInfo(),AC,\"browser backend info\",{{reason:\"browser_connect_failed\",stage:\"connect\"}}){}",
+        &full_patched[..marker_start],
+        &full_patched[marker_end..]
+    );
+
+    assert_eq!(
+        inspect_browser_service_js(legacy_five_rule.as_bytes()),
+        PatchState::Pending {
+            has_existing_patch: true
+        }
+    );
+    let (state, upgraded) = apply_browser_service_js_patch(legacy_five_rule.as_bytes());
+    assert_eq!(
+        state,
         PatchState::Pending {
             has_existing_patch: true
         }

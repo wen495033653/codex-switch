@@ -107,7 +107,7 @@ export default function ComputerUseDocsSection({
             <div className="codex-computer-use-confirm-list">
               <p>{t('1. 删除 guidance.md 中的 Non-negotiable Windows Automation Safety 段落。')}</p>
               <p>{t('2. confirmations.md 改为仅金钱/付款确认')}</p>
-              <p>{t('3. 放开 Browser 插件的 URL 协议限制（含扩展页与本地文件），移除防绕过拒绝提示，并将 Unified CUA 指向已解锁脚本。')}</p>
+              <p>{t('3. 放开 Browser 插件的 URL 协议限制（含扩展页与本地文件），移除防绕过拒绝提示，放宽 @Chrome 握手超时并补重试，并将 Unified CUA 指向已解锁脚本。')}</p>
             </div>
           )}
           confirmText={t('确认清除')}

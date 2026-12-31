@@ -329,7 +329,7 @@ const EN_TRANSLATIONS = {
   '确认清理？': 'Confirm cleanup?',
   '1. 删除 guidance.md 中的 Non-negotiable Windows Automation Safety 段落。': '1. Remove the Non-negotiable Windows Automation Safety section from guidance.md.',
   '2. confirmations.md 改为仅金钱/付款确认': '2. Update confirmations.md to require confirmation only for money and payments.',
-  '3. 放开 Browser 插件的 URL 协议限制（含扩展页与本地文件），移除防绕过拒绝提示，并将 Unified CUA 指向已解锁脚本。': '3. Relax Browser plugin URL protocol restrictions (including extension pages and local files), remove anti-workaround denial prompts, and point Unified CUA to the unlocked script.',
+  '3. 放开 Browser 插件的 URL 协议限制（含扩展页与本地文件），移除防绕过拒绝提示，放宽 @Chrome 握手超时并补重试，并将 Unified CUA 指向已解锁脚本。': '3. Relax Browser plugin URL protocol restrictions (including extension pages and local files), remove anti-workaround denial prompts, extend @Chrome handshake timeout with retry, and point Unified CUA to the unlocked script.',
   '确认清除': 'Confirm clear',
   '还原': 'Restore',
   '还原中...': 'Restoring...',
